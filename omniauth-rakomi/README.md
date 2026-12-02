@@ -7,7 +7,7 @@
 | Option | Default |
 |---|---|
 | `name` | `rakomi` |
-| `issuer` | `https://api.rakomi.com` |
+| `issuer` | none, required (see below) |
 | `discovery` | `true` (endpoints and keys come from the issuer's discovery document) |
 | `response_type` | `code` |
 | `pkce` | `true` |
@@ -30,6 +30,9 @@ Create an OAuth client in the Rakomi dashboard with the redirect URI `https://<y
 # config/initializers/omniauth.rb (Rails) or your Rack builder
 Rails.application.config.middleware.use OmniAuth::Builder do
   provider :rakomi,
+           # The issuer of the environment whose users sign in: the exact `iss` value its tokens carry,
+           # e.g. https://api.rakomi.com/t/tn_...
+           issuer: ENV.fetch("RAKOMI_ISSUER"),
            client_options: {
              identifier: ENV.fetch("RAKOMI_CLIENT_ID"),
              secret: ENV.fetch("RAKOMI_CLIENT_SECRET"),
@@ -37,6 +40,14 @@ Rails.application.config.middleware.use OmniAuth::Builder do
            }
 end
 ```
+
+`issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
+own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that
+the discovery document and every `id_token` name exactly that issuer. Without a valid `issuer` (an `https` URL
+with no user information, query or fragment; `http` only for `localhost`) the strategy raises
+`OmniAuth::Rakomi::ConfigurationError` when it is built, before any network call; with `OmniAuth::Builder` that
+is the first request through it. When you set options in a `setup` phase, a sign-in, callback or logout request
+without a valid issuer fails with the OmniAuth failure message `missing_issuer` or `invalid_issuer`.
 
 OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that request against CSRF (in Rails, with
 `omniauth-rails_csrf_protection`). After the callback, `request.env["omniauth.auth"]` holds the user, with
