@@ -12,6 +12,10 @@ Security: `Rakomi.discover` no longer has a default issuer.
 - Breaking: a missing, blank or invalid issuer (not a string, not an `https` URL, with user information, a query
   or a fragment) raises the new `Rakomi::ConfigurationError` before any request is made. An invalid issuer used to
   raise `Rakomi::DiscoveryError`; `Rakomi::DiscoveryError` is now raised only for what the issuer serves.
+- `Rakomi.discover` reads the issuer's OAuth 2.0 Authorization Server Metadata (RFC 8414,
+  `https://host/.well-known/oauth-authorization-server/t/tn_...`) first and its OpenID Connect discovery
+  document second. A document that cannot be fetched or read moves on to the next URL; a document naming
+  another issuer, or lacking a required field, stops discovery.
 
 ## 0.1.0
 

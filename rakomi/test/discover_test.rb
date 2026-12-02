@@ -21,6 +21,7 @@ end
 class DiscoverTest < Minitest::Test
   ISSUER = "https://api.rakomi.com/t/tn_0123456789abcdef0123456789abcdef"
   CONFIG_URL = "#{ISSUER}/.well-known/openid-configuration".freeze
+  AS_URL = "https://api.rakomi.com/.well-known/oauth-authorization-server/t/tn_0123456789abcdef0123456789abcdef"
   JWKS_URL = "#{ISSUER}/.well-known/jwks.json".freeze
 
   def configuration(overrides = {})
@@ -66,7 +67,73 @@ class DiscoverTest < Minitest::Test
     assert_equal "#{ISSUER}/oauth/token", discovery.token_endpoint
     assert_equal "#{ISSUER}/oauth/userinfo", discovery.userinfo_endpoint
     assert_equal "k1", discovery.keys.first["kid"]
-    assert_equal [CONFIG_URL, JWKS_URL], fake.requested
+    assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+  end
+
+  def as_metadata(overrides = {})
+    configuration(overrides).reject { |k, _| %w[subject_types_supported id_token_signing_alg_values_supported].include?(k) }
+  end
+
+  def test_discovery_uris
+    uris = ->(issuer) { Rakomi::Discoverer.discovery_uris(URI(issuer)).map(&:to_s) }
+    assert_equal ["https://id.example.com/.well-known/oauth-authorization-server/t/tn_x",
+                  "https://id.example.com/t/tn_x/.well-known/openid-configuration"], uris.("https://id.example.com/t/tn_x")
+    assert_equal uris.("https://id.example.com/t/tn_x"), uris.("https://id.example.com/t/tn_x/")
+    assert_equal ["https://id.example.com:8443/.well-known/oauth-authorization-server",
+                  "https://id.example.com:8443/.well-known/openid-configuration"], uris.("https://id.example.com:8443")
+  end
+
+  def test_uses_authorization_server_metadata_first
+    fake = FakeHTTP.new(AS_URL => [200, JSON.generate(as_metadata)], CONFIG_URL => [200, JSON.generate(configuration)],
+                        JWKS_URL => [200, JSON.generate(jwks)])
+    discovery = Rakomi.discover(ISSUER, http: fake)
+    assert_equal ISSUER, discovery.issuer
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+  end
+
+  def test_authorization_server_metadata_needs_its_required_fields
+    fake = FakeHTTP.new(AS_URL => [200, JSON.generate(as_metadata.except("response_types_supported"))],
+                        CONFIG_URL => [200, JSON.generate(configuration)])
+    assert_refused(/oauth-authorization-server lacks response_types_supported/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL], fake.requested
+  end
+
+  def test_falls_back_to_openid_configuration_after_a_failure
+    [[500, "{}"], [200, "<html>"], [200, "[]"]].each do |failure|
+      fake = FakeHTTP.new(AS_URL => failure, CONFIG_URL => [200, JSON.generate(configuration)],
+                          JWKS_URL => [200, JSON.generate(jwks)])
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+    end
+  end
+
+  def test_falls_back_to_openid_configuration_after_a_transport_failure
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
+    def fake.get(uri)
+      raise Rakomi::DiscoveryError, "timed out fetching #{uri}" if uri.to_s == AS_URL
+
+      super
+    end
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+  end
+
+  def test_metadata_of_another_issuer_stops_discovery
+    ["https://api.rakomi.com", "#{ISSUER}/"].each do |other|
+      fake = FakeHTTP.new(AS_URL => [200, JSON.generate(as_metadata("issuer" => other))],
+                          CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
+      assert_refused(/oauth-authorization-server names issuer/) { Rakomi.discover(ISSUER, http: fake) }
+      assert_equal [AS_URL], fake.requested
+    end
+  end
+
+  def test_reports_the_last_failure_other_than_not_found
+    assert_refused(/answered HTTP 503/) { Rakomi.discover(ISSUER, http: FakeHTTP.new(AS_URL => [503, ""])) }
+  end
+
+  def test_no_discovery_document
+    fake = FakeHTTP.new({})
+    assert_refused(/no discovery document found/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
   end
 
   def test_has_no_default_issuer
