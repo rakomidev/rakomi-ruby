@@ -16,6 +16,8 @@ Security: `Rakomi.discover` no longer has a default issuer.
   `https://host/.well-known/oauth-authorization-server/t/tn_...`) first and its OpenID Connect discovery
   document second. A document that cannot be fetched or read moves on to the next URL; a document naming
   another issuer, or lacking a required field, stops discovery.
+- Plain `http` is accepted for the issuer, the URLs it publishes and the requests only on a loopback host
+  (`localhost`, `127.0.0.1`, `[::1]`), for local development. Every other host still needs `https`.
 
 ## 0.1.0
 

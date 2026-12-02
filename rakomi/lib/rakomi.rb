@@ -12,11 +12,13 @@ module Rakomi
   # The discovery document or the JWKS the issuer serves failed a check, or could not be fetched.
   class DiscoveryError < Error; end
 
-  # Fetches <issuer>/.well-known/openid-configuration and the JWKS at its jwks_uri.
+  # Fetches the issuer's RFC 8414 metadata (or, when that cannot be fetched or read, its OpenID Connect discovery
+  # document) and the JWKS at its jwks_uri.
   #
   # The issuer is required and has no default: it is the issuer of the environment whose tokens you
-  # accept, the exact `iss` value they carry. It must be an https URL without user information, query or
-  # fragment, or Rakomi::ConfigurationError is raised before any request is made.
+  # accept, the exact `iss` value they carry. It must be an https URL (plain http only for localhost, 127.0.0.1
+  # or [::1]) without user information, query or fragment, or Rakomi::ConfigurationError is raised before any
+  # request is made.
   #
   # The document must name exactly the issuer given here and carry the fields OpenID Connect Discovery 1.0
   # requires. Raises Rakomi::DiscoveryError otherwise.

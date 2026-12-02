@@ -35,11 +35,12 @@ A document that is read must pass the checks below; otherwise discovery stops wi
 `issuer` has no default. Every environment of a Rakomi tenant is its own issuer with its own keys, and only
 you know which one your application trusts. It raises `Rakomi::ConfigurationError`, before any request, when
 the issuer is `nil`, blank, not a string, not an `https` URL, or carries user information, a query or a
-fragment.
+fragment. Plain `http` is accepted only on a loopback host (`localhost`, `127.0.0.1`, `[::1]`), for local
+development; the same rule applies to every URL the issuer publishes and to every request.
 
 It raises `Rakomi::DiscoveryError` when:
 
-- `jwks_uri` or an endpoint URL is not `https`;
+- `jwks_uri` or an endpoint URL is not `https` (or `http` on a loopback host);
 - neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB, or
   the JWKS response does not;
 - the document names an issuer other than exactly the one passed in (a trailing slash counts);

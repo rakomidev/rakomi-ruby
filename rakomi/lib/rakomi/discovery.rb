@@ -82,8 +82,9 @@ module Rakomi
       rescue URI::InvalidURIError
         raise ConfigurationError, "issuer is not a valid URL: #{issuer.inspect}"
       end
-      unless uri.is_a?(URI::HTTPS) && uri.host && !uri.host.empty?
-        raise ConfigurationError, "issuer must be an https URL: #{issuer.inspect}"
+      unless HTTPClient.permitted?(uri)
+        raise ConfigurationError,
+              "issuer must be an https URL (http only for localhost, 127.0.0.1 or [::1]): #{issuer.inspect}"
       end
       raise ConfigurationError, "issuer must not carry user information" if uri.userinfo
       raise ConfigurationError, "issuer must not carry a query or fragment" if uri.query || uri.fragment
@@ -133,8 +134,9 @@ module Rakomi
       raise DiscoveryError, "#{name} must be a string" unless value.is_a?(String)
 
       uri = URI.parse(value)
-      unless uri.is_a?(URI::HTTPS) && uri.host && !uri.host.empty?
-        raise DiscoveryError, "#{name} must be an https URL: #{value.inspect}"
+      unless HTTPClient.permitted?(uri)
+        raise DiscoveryError, "#{name} must be an https URL (http only for localhost, 127.0.0.1 or [::1]): " \
+                              "#{value.inspect}"
       end
       raise DiscoveryError, "#{name} must not carry user information" if uri.userinfo
 

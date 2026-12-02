@@ -178,6 +178,29 @@ class DiscoverTest < Minitest::Test
     assert_issuer_refused(ISSUER.sub("https:", "http:"), /issuer must be an https URL/)
   end
 
+  def test_refuses_http_issuer_on_a_host_that_only_looks_local
+    %w[http://localhost.example.com http://127.0.0.2 http://0.0.0.0 http://[::2] http://localhost@example.com
+       ftp://localhost].each do |issuer|
+      fake = http
+      assert_raises(Rakomi::ConfigurationError, issuer) { Rakomi.discover(issuer, http: fake) }
+      assert_empty fake.requested, issuer
+    end
+  end
+
+  def test_accepts_http_issuer_on_a_loopback_host
+    %w[http://localhost:3001 http://127.0.0.1:3001 http://[::1]:3001 http://LOCALHOST:3001].each do |base|
+      issuer = "#{base}/t/tn_x"
+      jwks_url = "#{base}/.well-known/jwks.json"
+      fake = FakeHTTP.new(
+        "#{base}/t/tn_x/.well-known/openid-configuration" =>
+          [200, JSON.generate(configuration("issuer" => issuer, "jwks_uri" => jwks_url,
+                                            "token_endpoint" => "#{base}/oauth/token"))],
+        jwks_url => [200, JSON.generate(jwks)]
+      )
+      assert_equal issuer, Rakomi.discover(issuer, http: fake).issuer
+    end
+  end
+
   def test_refuses_issuer_with_query
     assert_issuer_refused("#{ISSUER}?x=1", /query or fragment/)
   end
@@ -256,10 +279,39 @@ end
 
 class HTTPClientTest < Minitest::Test
   def test_refuses_non_https_before_connecting
-    error = assert_raises(Rakomi::DiscoveryError) do
-      Rakomi::HTTPClient.new.get(URI("http://api.rakomi.com/.well-known/openid-configuration"))
+    %w[http://api.rakomi.com/x http://localhost.example.com/x http://127.0.0.2/x].each do |url|
+      called = false
+      with_net_http_start(->(*_args, **_kwargs) { called = true }) do
+        error = assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI(url)) }
+        assert_match(/non-https/, error.message)
+      end
+      refute called, url
     end
-    assert_match(/non-https/, error.message)
+  end
+
+  def test_permits_plain_http_only_on_a_loopback_host
+    %w[http://localhost:3001/x http://127.0.0.1/x http://[::1]:3001/x https://api.rakomi.com/x].each do |url|
+      assert Rakomi::HTTPClient.permitted?(URI(url)), url
+    end
+    %w[http://api.rakomi.com/x http://localhost.example.com/x http://127.0.0.2/x http://[::2]/x ftp://localhost/x
+       https:/x].each do |url|
+      refute Rakomi::HTTPClient.permitted?(URI(url)), url
+    end
+  end
+
+  def test_connects_without_tls_to_a_loopback_host
+    seen = nil
+    capture = lambda do |host, port, **options|
+      seen = [host, port, options]
+      raise Net::ReadTimeout
+    end
+    with_net_http_start(capture) do
+      assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI("http://[::1]:3001/x")) }
+    end
+    assert_equal "::1", seen[0]
+    assert_equal 3001, seen[1]
+    assert_equal false, seen[2][:use_ssl]
+    refute seen[2].key?(:verify_mode)
   end
 
   def test_wraps_timeouts
