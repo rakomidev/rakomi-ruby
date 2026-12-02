@@ -19,7 +19,7 @@ class FakeHTTP
 end
 
 class DiscoverTest < Minitest::Test
-  ISSUER = "https://api.rakomi.com"
+  ISSUER = "https://api.rakomi.com/t/tn_0123456789abcdef0123456789abcdef"
   CONFIG_URL = "#{ISSUER}/.well-known/openid-configuration".freeze
   JWKS_URL = "#{ISSUER}/.well-known/jwks.json".freeze
 
@@ -49,6 +49,14 @@ class DiscoverTest < Minitest::Test
     assert_match pattern, error.message
   end
 
+  # A bad issuer argument is a configuration error, raised before any request.
+  def assert_issuer_refused(issuer, pattern)
+    fake = http
+    error = assert_raises(Rakomi::ConfigurationError) { Rakomi.discover(issuer, http: fake) }
+    assert_match pattern, error.message
+    assert_empty fake.requested
+  end
+
   def test_discovers_configuration_and_keys
     fake = http
     discovery = Rakomi.discover(ISSUER, http: fake)
@@ -61,9 +69,33 @@ class DiscoverTest < Minitest::Test
     assert_equal [CONFIG_URL, JWKS_URL], fake.requested
   end
 
-  def test_default_issuer
-    assert_equal ISSUER, Rakomi::DEFAULT_ISSUER
-    assert_equal ISSUER, Rakomi.discover(http: http).issuer
+  def test_has_no_default_issuer
+    refute Rakomi.const_defined?(:DEFAULT_ISSUER)
+    fake = http
+    assert_raises(ArgumentError) { Rakomi.discover(http: fake) }
+    assert_empty fake.requested
+  end
+
+  def test_refuses_nil_issuer_before_any_request
+    assert_issuer_refused(nil, /issuer is required and has no default/)
+  end
+
+  def test_refuses_blank_issuer_before_any_request
+    assert_issuer_refused("", /issuer is required and has no default/)
+    assert_issuer_refused("  ", /issuer is required and has no default/)
+  end
+
+  def test_refuses_non_string_issuer
+    assert_issuer_refused(URI(ISSUER), /issuer must be a string/)
+  end
+
+  def test_refuses_invalid_issuer_url
+    assert_issuer_refused("https://api.rakomi.com/t/tn_ x", /issuer is not a valid URL/)
+  end
+
+  def test_configuration_error_is_a_rakomi_error
+    assert_operator Rakomi::ConfigurationError, :<, Rakomi::Error
+    refute_operator Rakomi::ConfigurationError, :<, Rakomi::DiscoveryError
   end
 
   def test_issuer_with_path_keeps_the_path
@@ -76,15 +108,26 @@ class DiscoverTest < Minitest::Test
   end
 
   def test_refuses_http_issuer
-    assert_refused(/issuer must be an https URL/) { Rakomi.discover("http://api.rakomi.com", http: http) }
+    assert_issuer_refused(ISSUER.sub("https:", "http:"), /issuer must be an https URL/)
   end
 
   def test_refuses_issuer_with_query
-    assert_refused(/query or fragment/) { Rakomi.discover("#{ISSUER}?x=1", http: http) }
+    assert_issuer_refused("#{ISSUER}?x=1", /query or fragment/)
+  end
+
+  def test_refuses_issuer_with_fragment
+    assert_issuer_refused("#{ISSUER}#x", /query or fragment/)
   end
 
   def test_refuses_issuer_with_userinfo
-    assert_refused(/user information/) { Rakomi.discover("https://u:p@api.rakomi.com", http: http) }
+    assert_issuer_refused(ISSUER.sub("https://", "https://u:p@"), /user information/)
+  end
+
+  def test_refuses_a_document_of_another_issuer_on_the_same_host
+    config = configuration("issuer" => "https://api.rakomi.com")
+    assert_refused(%r{names issuer "https://api\.rakomi\.com", expected}) do
+      Rakomi.discover(ISSUER, http: http(config))
+    end
   end
 
   def test_refuses_issuer_mismatch

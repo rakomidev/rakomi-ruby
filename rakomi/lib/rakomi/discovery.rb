@@ -56,12 +56,31 @@ module Rakomi
       introspection_endpoint
     ].freeze
 
+    MISSING_ISSUER = "issuer is required and has no default: pass the issuer of the environment whose tokens " \
+                     "you accept, the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_...)"
+
     module_function
 
-    def call(issuer, http:)
-      issuer_uri = parse_https(issuer, "issuer")
-      raise DiscoveryError, "issuer must not carry a query or fragment" if issuer_uri.query || issuer_uri.fragment
+    # Checks the issuer passed in by the caller and returns it parsed. Raises Rakomi::ConfigurationError.
+    def issuer_uri(issuer)
+      raise ConfigurationError, MISSING_ISSUER if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
+      raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
 
+      uri = begin
+        URI.parse(issuer)
+      rescue URI::InvalidURIError
+        raise ConfigurationError, "issuer is not a valid URL: #{issuer.inspect}"
+      end
+      unless uri.is_a?(URI::HTTPS) && uri.host && !uri.host.empty?
+        raise ConfigurationError, "issuer must be an https URL: #{issuer.inspect}"
+      end
+      raise ConfigurationError, "issuer must not carry user information" if uri.userinfo
+      raise ConfigurationError, "issuer must not carry a query or fragment" if uri.query || uri.fragment
+
+      uri
+    end
+
+    def call(issuer, issuer_uri, http:)
       configuration = fetch_json(http, configuration_uri(issuer_uri), "openid-configuration")
       check_configuration(configuration, issuer)
 
