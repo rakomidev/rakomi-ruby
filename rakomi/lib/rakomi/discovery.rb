@@ -240,9 +240,14 @@ module Rakomi
       document
     end
 
-    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String].
+    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String]. The
+    # built-in transport already runs each request under this deadline, so it is not wrapped a second time.
     def request(http, deadline, uri, what)
-      status, body = deadline.run { http.get(uri) }
+      status, body = if http.instance_of?(HTTPClient) && http.bound_by?(deadline)
+                       http.get(uri)
+                     else
+                       deadline.run { http.get(uri) }
+                     end
       raise DiscoveryError, "the transport did not return [Integer, String]" unless status.is_a?(Integer) && body.is_a?(String)
 
       [status, body]

@@ -772,6 +772,96 @@ class HTTPClientTest < Minitest::Test
     assert_operator took, :<, 1.0
   end
 
+  def live_workers
+    Thread.list.select { |thread| thread.alive? && thread.name == Rakomi::Deadline::WORKER_NAME }
+  end
+
+  # A killed worker ends as soon as its blocking call is interrupted; give it a moment, then none may be left.
+  def assert_no_worker_survives(threads)
+    gone_by = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
+    sleep 0.01 while threads.any?(&:alive?) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < gone_by
+    assert_empty threads.select(&:alive?)
+  end
+
+  # A run inside a run (a caller's transport that bounds itself by its own deadline): when the outer deadline
+  # wins, the inner worker, the one holding the socket, is killed too.
+  def test_no_worker_survives_when_an_outer_deadline_wins
+    outer = Rakomi::Deadline.new(0.2)
+    inner = Rakomi::Deadline.new(5)
+    workers = Queue.new
+    error = assert_raises(Rakomi::DiscoveryError) do
+      outer.run do
+        workers << Thread.current
+        inner.run do
+          workers << Thread.current
+          sleep 5
+        end
+      end
+    end
+    assert_match(/timed out after 0.2 s/, error.message)
+    assert_equal 2, workers.size
+    assert_no_worker_survives(Array.new(workers.size) { workers.pop })
+  end
+
+  def test_no_worker_survives_when_the_caller_is_interrupted
+    workers = Queue.new
+    caller_error = Class.new(StandardError)
+    caller = Thread.new do
+      Thread.current.report_on_exception = false
+      Rakomi::Deadline.new(5).run do
+        workers << Thread.current
+        sleep 5
+      end
+    end
+    worker = workers.pop
+    sleep 0.01 until caller.stop?
+    caller.raise(caller_error, "interrupted")
+    assert_raises(caller_error) { caller.join }
+    assert_no_worker_survives([worker])
+
+    caller = Thread.new { Rakomi::Deadline.new(5).run { workers << Thread.current && sleep(5) } }
+    worker = workers.pop
+    caller.kill.join
+    assert_no_worker_survives([worker])
+  end
+
+  # The built-in transport runs each request under the deadline once: one worker per request, none left after
+  # the deadline ends discovery.
+  def test_the_built_in_transport_runs_each_request_in_one_worker
+    before = live_workers
+    workers_per_request = Queue.new
+    server = LocalServer.new do |socket, _head|
+      workers_per_request << (live_workers - before).size
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover("http://127.0.0.1:#{server.port}", timeout: 0.3) }
+    assert_match(/timed out after 0.3 s/, error.message)
+    assert_equal [1], Array.new(workers_per_request.size) { workers_per_request.pop }
+    assert_no_worker_survives(live_workers - before)
+  ensure
+    server&.close
+  end
+
+  def test_a_callers_transport_runs_in_one_worker_that_does_not_survive
+    before = live_workers
+    seen = Queue.new
+    transport = Object.new
+    transport.define_singleton_method(:get) do |_uri|
+      seen << Thread.current
+      sleep 5
+    end
+    assert_raises(Rakomi::DiscoveryError) do
+      Rakomi.discover("https://api.rakomi.com/t/tn_x", timeout: 0.2, http: transport)
+    end
+    assert_equal 1, seen.size
+    assert_equal Rakomi::Deadline::WORKER_NAME, seen.pop.name
+    assert_no_worker_survives(live_workers - before)
+  end
+
   def test_run_returns_the_value_or_raises_what_the_block_raised
     deadline = Rakomi::Deadline.new(5)
     assert_equal 42, deadline.run { 42 }
