@@ -451,6 +451,34 @@ class StrategyTest < Minitest::Test
     assert_equal 2, calls
   end
 
+  # The JWK::Set built from the shared Discovery is frozen through and through, and an id_token still verifies
+  # against it, with a kid and without one.
+  def test_the_key_set_is_frozen_and_verifies_an_id_token
+    key = OpenSSL::PKey::RSA.generate(2048)
+    public_jwk = JSON::JWK.new(key.public_key).merge("kid" => "k1")
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      discovery = test.discovery_for(issuer)
+      Rakomi::Discoverer.deep_freeze(Rakomi::Discovery.new(configuration: discovery.configuration,
+                                                           jwks: { "keys" => [public_jwk.to_hash] }))
+    end
+    strategy = OmniAuth::Strategies::Rakomi.new(->(_env) { [404, {}, []] }, issuer: ISSUER,
+                                                                            client_options: CLIENT_OPTIONS.dup)
+    jwks = strategy.send(:config).jwks
+    assert_predicate jwks, :frozen?
+    assert(jwks.all?(&:frozen?))
+    assert(jwks.first.values.all?(&:frozen?))
+    assert_raises(FrozenError) { jwks.first[:kid] = "k2" }
+
+    claims = { iss: ISSUER, sub: "u1", aud: "client-123", exp: Time.now.to_i + 60, iat: Time.now.to_i }
+    with_kid = JSON::JWT.new(claims).tap { |jwt| jwt.kid = "k1" }.sign(key, :RS256).to_s
+    without_kid = JSON::JWT.new(claims).sign(key, :RS256).to_s
+    [with_kid, without_kid].each do |id_token|
+      assert_equal "u1", strategy.send(:decode_id_token, id_token).sub
+    end
+  end
+
   def test_issuer_can_be_overridden
     @strategy_options = { issuer: "https://id.example.com" }
     authorize_redirect

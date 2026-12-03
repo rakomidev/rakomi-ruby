@@ -655,9 +655,23 @@ class DiscoverTest < Minitest::Test
   end
 
   def test_results_are_frozen
-    discovery = Rakomi.discover(ISSUER, http: http)
+    discovery = Rakomi.discover(ISSUER, http: http(configuration("extra" => { "list" => [{ "x" => "y" }] })))
+    assert_predicate discovery, :frozen?
     assert_predicate discovery.configuration, :frozen?
     assert_predicate discovery.jwks, :frozen?
+  end
+
+  # A Discovery is shared (omniauth-rakomi keeps one per issuer for every request): none of its parts can change.
+  def test_results_are_frozen_through_and_through
+    discovery = Rakomi.discover(ISSUER, http: http(configuration("extra" => { "list" => [{ "x" => "y" }] })))
+    assert_raises(FrozenError) { discovery.jwks = {} }
+    assert_raises(FrozenError) { discovery.keys << {} }
+    assert_raises(FrozenError) { discovery.keys.first["kid"] = "k2" }
+    assert_raises(FrozenError) { discovery.keys.first["kid"] << "x" }
+    assert_raises(FrozenError) { discovery.configuration["response_types_supported"] << "token" }
+    assert_raises(FrozenError) { discovery.issuer << "x" }
+    assert_raises(FrozenError) { discovery.configuration["extra"]["list"].first["x"] << "z" }
+    assert_equal "k1", discovery.keys.first["kid"]
   end
 end
 

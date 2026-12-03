@@ -45,6 +45,9 @@ module Rakomi
   # @raise [Rakomi::ConfigurationError] a missing or invalid issuer or timeout, before any request
   # @raise [Rakomi::DiscoveryError] discovery failed or ran out of time
   #
+  # The result is frozen through and through (the Discovery, its configuration, its JWKS and every value in
+  # them), so it can be shared between threads.
+  #
   #   discovery = Rakomi.discover(ENV.fetch("RAKOMI_ISSUER")) # e.g. "https://api.rakomi.com/t/tn_..."
   #   discovery.jwks_uri # => the issuer's own key set
   #   discovery.keys     # => [{ "kty" => "RSA", "kid" => "...", ... }]

@@ -85,8 +85,17 @@ module OmniAuth
         define_method(name) { @discovery.public_send(name) }
       end
 
+      # The keys as a JSON::JWK::Set, frozen through and through like the Discovery they come from.
       def jwks
-        @jwks ||= JSON::JWK::Set.new(@discovery.keys)
+        @jwks ||= DiscoveredConfig.deep_freeze(JSON::JWK::Set.new(@discovery.keys))
+      end
+
+      def self.deep_freeze(value)
+        case value
+        when Hash then value.each { |key, member| deep_freeze(key) && deep_freeze(member) }
+        when Array then value.each { |item| deep_freeze(item) }
+        end
+        value.freeze
       end
     end
   end

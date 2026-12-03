@@ -214,7 +214,17 @@ module Rakomi
       jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
       check_jwks(jwks)
 
-      Discovery.new(configuration: configuration.freeze, jwks: jwks.freeze)
+      Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks)).freeze
+    end
+
+    # Freezes a parsed JSON value and everything in it, so that a Discovery shared between threads (a cache of
+    # them, for one) cannot be changed through any of its parts.
+    def deep_freeze(value)
+      case value
+      when Hash then value.each { |key, member| deep_freeze(key) && deep_freeze(member) }
+      when Array then value.each { |item| deep_freeze(item) }
+      end
+      value.freeze
     end
 
     # The discovery URLs of an issuer, in the order they are tried: RFC 8414 (section 3.1) inserts the well-known
