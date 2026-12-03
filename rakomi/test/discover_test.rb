@@ -729,8 +729,6 @@ class DiscoverTest < Minitest::Test
     assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
   end
 
-  # A transport error may quote the URL it requested, the jwks_uri of the document included: its message is
-  # escaped too.
   # An error of the caller's transport may quote the URL, its authority or its host (and anything a document
   # put in them): its text never reaches the message, even escaped, and it is never kept as the cause.
   def assert_no_part_of_the_url(error, url)
