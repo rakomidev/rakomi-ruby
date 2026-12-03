@@ -696,6 +696,77 @@ class DiscoverTest < Minitest::Test
     assert_equal [AS_URL], fake.requested
   end
 
+  # Moves Rakomi::Deadline's clock on by `skip` seconds whenever the transport is asked for `skip_on`, so the
+  # deadline passes while the request itself returns normally (or, for an answer of :raise, fails with IOError).
+  def with_clock_skipping_on(fake, skip_on, skip)
+    offset = 0
+    clock = Rakomi::Deadline.method(:now)
+    Rakomi::Deadline.singleton_class.send(:remove_method, :now)
+    Rakomi::Deadline.define_singleton_method(:now) { clock.call + offset }
+    fake.define_singleton_method(:get) do |uri|
+      offset += skip if uri.to_s == skip_on
+      answer = super(uri)
+      raise IOError, "down: #{uri}" if answer == :raise
+
+      answer
+    end
+    yield
+  ensure
+    Rakomi::Deadline.singleton_class.send(:remove_method, :now)
+    Rakomi::Deadline.define_singleton_method(:now, clock)
+  end
+
+  # The deadline passes while a request returns normally with a failure (a status other than 200, a body over
+  # 1 MiB, a body that is not JSON): discovery stops with the timeout error, it never moves on to the next URL
+  # nor reports that failure.
+  def test_a_deadline_passed_during_a_failed_request_is_a_timeout
+    big = "{" + (" " * Rakomi::HTTPClient::MAX_BODY_BYTES) + "}"
+    [[500, "{}"], [200, big], [200, "not json"], [200, "[]"]].each do |answer|
+      fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => [200, JSON.generate(configuration)],
+                          JWKS_URL => [200, JSON.generate(jwks)])
+      with_clock_skipping_on(fake, AS_URL, 11) do
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded), answer.first.to_s) { Rakomi.discover(ISSUER, http: fake) }
+        assert_equal "discovery timed out after 10 s", error.message
+        assert_nil error.cause
+      end
+      assert_equal [AS_URL], fake.requested
+    end
+  end
+
+  # The same on the last discovery URL: the timeout error, not the last failure nor "no discovery document".
+  def test_a_deadline_passed_during_the_last_failed_request_is_a_timeout
+    [[500, "{}"], [404, "{}"], [200, "not json"]].each do |answer|
+      fake = FakeHTTP.new(AS_URL => [500, "{}"], CONFIG_URL => answer)
+      with_clock_skipping_on(fake, CONFIG_URL, 11) do
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded), answer.first.to_s) { Rakomi.discover(ISSUER, http: fake) }
+        assert_equal "discovery timed out after 10 s", error.message
+        assert_nil error.cause
+      end
+      assert_equal [AS_URL, CONFIG_URL], fake.requested
+    end
+  end
+
+  # The same for the jwks_uri: a JWKS request that fails after the time ran out is the timeout error.
+  def test_a_deadline_passed_during_a_failed_jwks_request_is_a_timeout
+    big = "{" + (" " * Rakomi::HTTPClient::MAX_BODY_BYTES) + "}"
+    [[404, "{}"], [503, "{}"], [200, big], [200, "not json"], [200, "{}"], [200, '{"keys":[]}']].each do |answer|
+      fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => answer)
+      with_clock_skipping_on(fake, JWKS_URL, 11) do
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded), answer.first.to_s) { Rakomi.discover(ISSUER, http: fake) }
+        assert_equal "discovery timed out after 10 s", error.message
+        assert_nil error.cause
+      end
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+    end
+    # A transport error after the time ran out.
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => :raise)
+    with_clock_skipping_on(fake, JWKS_URL, 11) do
+      error = assert_raises(Rakomi.const_get(:DeadlineExceeded)) { Rakomi.discover(ISSUER, http: fake) }
+      assert_equal "discovery timed out after 10 s", error.message
+      assert_nil error.cause
+    end
+  end
+
   # The caller's own transport gets the same deadline as the built-in one: a hanging get is abandoned.
   def test_a_callers_transport_is_bound_by_the_deadline
     fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
@@ -729,8 +800,6 @@ class DiscoverTest < Minitest::Test
     assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
   end
 
-  # A transport error may quote the URL it requested, the jwks_uri of the document included: its message is
-  # escaped too.
   # An error of the caller's transport may quote the URL, its authority or its host (and anything a document
   # put in them): its text never reaches the message, even escaped, and it is never kept as the cause.
   def assert_no_part_of_the_url(error, url)
@@ -763,6 +832,19 @@ class DiscoverTest < Minitest::Test
       ["down:", "secret", "u202E"].each { |part| refute_includes error.message, part }
       assert_nil error.cause
     end
+  end
+
+  # The class name of a caller's error is caller text too: cut to 80 characters ("…" appended) and escaped.
+  def test_a_long_class_name_of_a_caller_transport_error_is_cut
+    long_name = "#{"E" * 100}\u202E"
+    caller_error = Class.new(StandardError)
+    caller_error.define_singleton_method(:name) { long_name }
+    transport = Object.new
+    transport.define_singleton_method(:get) { |_uri| raise caller_error }
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert error.message.end_with?(": request failed: #{"E" * 80}…"), error.message
+    ["\\u202E", "\u202E"].each { |part| refute_includes error.message, part }
+    assert_nil error.cause
   end
 
   def test_a_transport_answer_of_the_wrong_shape_is_refused
@@ -929,6 +1011,65 @@ class HTTPClientTest < Minitest::Test
         Rakomi::HTTPClient.new(deadline: deadline).get(URI("https://api.rakomi.com/x"))
       end
       assert_match(/timed out/, error.message)
+    end
+  end
+
+  OPEN_TIMEOUT_TEXT = "Failed to open TCP connection to api.rakomi.com:443 (execution expired)"
+
+  def assert_no_cause_and_no_host(error)
+    assert_nil error.cause
+    ["api.rakomi.com", ":443"].each { |part| refute_includes error.message, part }
+  end
+
+  # The worker wins the race: its connect times out just as the deadline passes. The timeout error it raises
+  # keeps no Net::OpenTimeout (whose text names host:port) as its cause.
+  def test_a_timeout_raised_by_the_worker_keeps_no_cause
+    deadline = Rakomi::Deadline.new(5)
+    expire = lambda do |*_args, **_kwargs|
+      deadline.instance_variable_set(:@at, Rakomi::Deadline.now - 1)
+      raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT
+    end
+    with_net_http_start(expire) do
+      error = assert_raises(Rakomi.const_get(:DeadlineExceeded)) do
+        Rakomi::HTTPClient.new(deadline: deadline).get(URI("https://api.rakomi.com/x"))
+      end
+      assert_match(/\Adiscovery timed out after 5 s\z/, error.message)
+      assert_no_cause_and_no_host(error)
+    end
+  end
+
+  # The waiting thread wins the race; it may itself be inside a rescue of the caller's, whose error is not kept.
+  def test_a_timeout_raised_by_the_waiting_thread_keeps_no_cause
+    with_net_http_start(->(*_args, **_kwargs) { sleep 5 }) do
+      begin
+        raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT
+      rescue Net::OpenTimeout
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded)) do
+          Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.05)).get(URI("https://api.rakomi.com/x"))
+        end
+      end
+      assert_no_cause_and_no_host(error)
+    end
+  end
+
+  # A connect that times out with time left, or any other wrapped failure, keeps no cause either.
+  def test_a_wrapped_transport_failure_keeps_no_cause
+    [Net::OpenTimeout.new(OPEN_TIMEOUT_TEXT), SocketError.new("getaddrinfo: api.rakomi.com:443"),
+     Errno::ECONNREFUSED.new("connect(2) for \"api.rakomi.com\" port 443")].each do |raised|
+      with_net_http_start(->(*_args, **_kwargs) { raise raised }) do
+        error = assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI("https://api.rakomi.com/x")) }
+        assert_no_cause_and_no_host(error)
+      end
+    end
+  end
+
+  # Through Rakomi.discover with the built-in transport: neither the timeout nor the last failure keeps a cause.
+  def test_discover_with_the_built_in_transport_keeps_no_cause
+    with_net_http_start(->(*_args, **_kwargs) { raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT }) do
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover("https://api.rakomi.com") }
+      assert_equal "openid-configuration at \"https://api.rakomi.com/.well-known/openid-configuration\": request timed out",
+                   error.message
+      assert_nil error.cause
     end
   end
 

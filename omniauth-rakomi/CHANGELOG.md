@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Requires `rakomi` 0.3.4: no discovery error keeps a cause that names the host, a deadline that passes during
+  the last discovery request or the `jwks_uri` request is reported as the timeout, and the class name of a
+  transport's error is cut to 80 characters in the message.
+
 ## 0.3.3
 
 - Requires `rakomi` 0.3.3: the text of an error raised by a transport passed to `Rakomi.discover` never

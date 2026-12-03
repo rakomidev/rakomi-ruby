@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.4
+
+Security: no timeout or transport error of the built-in transport keeps a cause that names the host.
+
+- When the request finished just as the time ran out, the timeout error was raised with the request's
+  `Net::OpenTimeout` as its `cause`, whose text names the host and port. Every timeout error, and every failed
+  request of the built-in transport, is now raised without a `cause`.
+- Once the time is up, discovery always raises its timeout error. Before, a last discovery request or a
+  `jwks_uri` request that failed (a status other than 200, a body over 1 MiB, a body that is not a JSON object
+  or not a valid JWKS, a transport error) after the time ran out was reported as that failure.
+- The class name of an error raised by your transport is cut to 80 characters in the message ("…" appended),
+  like every other text there. Before, it was escaped but shown whole.
+
 ## 0.3.3
 
 Security: the text of an error raised by your own transport never reaches an error message.
