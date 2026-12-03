@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.2
+
+Security: error messages escape what a document or the issuer could use to disguise them, and no request
+thread outlives the time limit of `Rakomi.discover`.
+
+- Every text from a discovery document or from the issuer in an error message (the issuer named by the
+  document, the issuer passed in, a request URL, the name of a `*_endpoint` member) writes control, format
+  (bidi controls such as U+202E included), line and paragraph separator characters (Unicode categories Cc, Cf,
+  Zl, Zp: 0x7F, C1 and NEL included) as `\uXXXX`, and bytes that are not valid UTF-8 as `\xXX`.
+- An issuer passed in that is not valid UTF-8 raises `Rakomi::ConfigurationError` instead of an `ArgumentError`.
+- `Rakomi::Deadline#run` kills its worker thread however it ends: the deadline passing, the caller interrupted
+  or killed while waiting, or an outer deadline winning. Before, a request run inside another run could leave
+  its thread and socket behind. The built-in transport is no longer run under the deadline twice.
+- A document whose root is a JSON object nested too deep for the JSON parser stops discovery, as in the other
+  Rakomi SDKs; before, the next URL was tried. A body that is not valid UTF-8 now moves on to the next URL;
+  before, the parser read such bytes. A member name `"\u0000"` is read like any other (now tested).
+- The `Rakomi::Discovery` returned is frozen through and through: the struct, its configuration and JWKS, and
+  every array, hash and string in them.
+
 ## 0.3.1
 
 Security: the time limit of `Rakomi.discover` covers each request from start to end, and a caller's own
