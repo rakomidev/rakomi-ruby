@@ -45,7 +45,9 @@ end
 Discovery is `Rakomi.discover` with its checks: RFC 8414 metadata first, then the OpenID Connect discovery
 document; the exact issuer; `https` endpoints only; no redirects; at most 1 MiB per document; 10 seconds for the
 whole discovery (see the [`rakomi` README](../rakomi/README.md)). When discovery fails, the sign-in, callback or
-logout request fails with the OmniAuth failure message `discovery_failed`.
+logout request fails with the OmniAuth failure message `discovery_failed`. A successful discovery is kept per
+issuer for 5 minutes (`OmniAuth::Rakomi::DiscoveryCache::TTL`, at most 32 issuers), so a new signing key is used
+at most 5 minutes after the issuer publishes it; a failed one is not kept.
 
 `issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
 own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that

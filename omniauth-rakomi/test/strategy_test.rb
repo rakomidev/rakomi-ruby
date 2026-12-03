@@ -26,6 +26,7 @@ class StrategyTest < Minitest::Test
   end
 
   def setup
+    OmniAuth::Rakomi::DiscoveryCache.clear
     @discovered_issuers = []
     discovered = @discovered_issuers
     test = self
@@ -255,6 +256,67 @@ class StrategyTest < Minitest::Test
   ensure
     Rack::OAuth2.singleton_class.send(:remove_method, :http_client)
     Rack::OAuth2.define_singleton_method(:http_client, original_client)
+  end
+
+  def with_clock(clock)
+    cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
+    cache.send(:alias_method, :original_now, :now)
+    cache.define_method(:now) { clock.call }
+    yield
+  ensure
+    cache.send(:alias_method, :now, :original_now)
+    cache.send(:remove_method, :original_now)
+  end
+
+  def sign_in_with(issuer)
+    response = Rack::MockRequest.new(build_app(issuer: issuer)).post("/auth/rakomi", "rack.session" => {})
+    assert_equal 302, response.status
+    refute_match(%r{/auth/failure}, response.headers["Location"])
+  end
+
+  # Each request runs on a fresh copy of the strategy, so without the cache every request discovered again.
+  def test_discovery_is_kept_per_issuer_for_a_bounded_time
+    time = 1000.0
+    other = "https://id.example.com"
+    with_clock(-> { time }) do
+      sign_in_with(ISSUER)
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER], @discovered_issuers
+
+      sign_in_with(other)
+      assert_equal [ISSUER, other], @discovered_issuers
+
+      time += OmniAuth::Rakomi::DiscoveryCache::TTL - 1
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER, other], @discovered_issuers
+
+      time += 2
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER, other, ISSUER], @discovered_issuers
+    end
+  end
+
+  def test_the_cache_holds_a_bounded_number_of_issuers
+    limit = OmniAuth::Rakomi::DiscoveryCache::MAX_ENTRIES
+    issuers = (0..limit).map { |i| "https://id#{i}.example.com" }
+    issuers.each { |issuer| OmniAuth::Rakomi::DiscoveryCache.fetch(issuer) }
+    OmniAuth::Rakomi::DiscoveryCache.fetch(issuers.last)
+    OmniAuth::Rakomi::DiscoveryCache.fetch(issuers.first)
+    assert_equal issuers + [issuers.first], @discovered_issuers
+  end
+
+  def test_a_failed_discovery_is_not_kept
+    calls = 0
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |_issuer, **|
+      calls += 1
+      raise Rakomi::DiscoveryError, "down"
+    end
+    2.times do
+      post "/auth/rakomi", {}, "rack.session" => {}
+      assert_equal "discovery_failed", URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h["message"]
+    end
+    assert_equal 2, calls
   end
 
   def test_issuer_can_be_overridden
