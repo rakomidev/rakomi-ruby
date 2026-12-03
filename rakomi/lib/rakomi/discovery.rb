@@ -292,18 +292,40 @@ module Rakomi
     # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String]. The
     # built-in transport already runs each request under this deadline, so it is not wrapped a second time.
     def request(http, deadline, uri, what)
-      status, body = if http.instance_of?(HTTPClient) && http.bound_by?(deadline)
-                       http.get(uri)
-                     else
-                       deadline.run { http.get(uri) }
-                     end
+      status, body = transport_get(http, deadline, uri, what)
       raise DiscoveryError, "the transport did not return [Integer, String]" unless status.is_a?(Integer) && body.is_a?(String)
 
       [status, body]
+    end
+
+    # The built-in transport fails with fixed texts only. An error of the caller's transport (a
+    # Rakomi::DiscoveryError, or any other StandardError) may quote the URL, its authority or its host, so its
+    # text never reaches the message, even escaped: the message names only its class, as the built-in transport
+    # does, and no error keeps it as its cause. A Rakomi::DeadlineExceeded it raises while time is left is such an
+    # error too; once the time is up, discovery stops with its own timeout error.
+    def transport_get(http, deadline, uri, what)
+      built_in = http.instance_of?(HTTPClient)
+      return http.get(uri) if built_in && http.bound_by?(deadline)
+
+      deadline.run { http.get(uri) }
     rescue DeadlineExceeded
-      raise
+      raise if built_in
+      raise deadline.timeout_error, cause: nil unless deadline.left.positive?
+
+      raise DiscoveryError, "#{what}: request failed: #{DeadlineExceeded}", cause: nil
     rescue DiscoveryError => e
-      raise DiscoveryError, "#{what}: #{URLCheck.escape(e.message)}"
+      raise DiscoveryError, "#{what}: #{URLCheck.escape(e.message)}", cause: nil if built_in
+
+      raise DiscoveryError, "#{what}: request failed: #{error_class_name(e)}", cause: nil
+    rescue StandardError => e
+      raise if built_in
+
+      raise DiscoveryError, "#{what}: request failed: #{error_class_name(e)}", cause: nil
+    end
+
+    # The name of an error's class, escaped like any other text (an anonymous class has no name).
+    def error_class_name(error)
+      URLCheck.escape(error.class.name || "an error of an anonymous class")
     end
 
     # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a

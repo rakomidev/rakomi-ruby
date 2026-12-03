@@ -61,6 +61,11 @@ module Rakomi
       end
     end
 
+    # The error #run raises once the time is up.
+    def timeout_error
+      DeadlineExceeded.new(message)
+    end
+
     private
 
     def message

@@ -50,7 +50,11 @@ issuer for 5 minutes (`OmniAuth::Rakomi::DiscoveryCache::TTL`, at most 32 issuer
 at most 5 minutes after the issuer publishes it; a failed one is not kept. Requests that find no kept discovery
 for the same issuer at the same time share one discovery and its result or error. A request timeout or a killed
 thread (`Rack::Timeout`, `Thread#raise`, `Thread#kill`) that hits the request running it still ends it, so the
-others wake up and discover again; none waits longer than 15 seconds (`OmniAuth::Rakomi::DiscoveryCache::WAIT_LIMIT`).
+others wake up and discover again. A request waits for another one's discovery at most 15 seconds
+(`OmniAuth::Rakomi::DiscoveryCache::WAIT_LIMIT`) and then runs its own, which has the 10-second limit of
+`Rakomi.discover`: plan for a request to spend up to about 25 seconds in discovery. A discovery that lands after
+the waiting requests gave it up is not kept. `Rakomi.discover` runs with the interrupt handling of the request
+that runs it: a deferral you set with `Thread.handle_interrupt` around the request holds there too.
 
 `issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
 own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that

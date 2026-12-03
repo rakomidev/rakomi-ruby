@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+Security: the text of an error raised by your own transport never reaches an error message.
+
+- An error raised by the transport passed as `http:` (a `Rakomi::DiscoveryError`, or any other
+  `StandardError`, which now also counts as a failed request) can quote the requested URL, its authority or its
+  host, the `jwks_uri` included. Its text is no longer shown, not even escaped: the message names only its
+  class (`jwks: request failed: Rakomi::DiscoveryError`), as for the built-in transport, and the error is not
+  kept as the `cause`. Errors of the built-in transport drop their `cause` too. A `Rakomi::DeadlineExceeded`
+  raised by your transport while time is left is a failed request; once the time is up, discovery raises its
+  own timeout error. Before, the message carried the transport's text, escaped.
+
 ## 0.3.2
 
 Security: error messages escape what a document or the issuer could use to disguise them, and no request
