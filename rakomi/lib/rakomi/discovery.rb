@@ -300,7 +300,7 @@ module Rakomi
     end
 
     # Scans a body before it is parsed: :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
-    # counted outside strings), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
+    # counted outside strings; the count never goes below zero, so extra closing brackets cannot hide depth), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
     # of a pair, otherwise nil. The rest of the body need not be valid JSON.
     def prescan(text)
       scanner = StringScanner.new(text)
@@ -313,7 +313,7 @@ module Rakomi
           depth += 1
           return :too_deep if depth > MAX_DEPTH
         when "}", "]"
-          depth -= 1
+          depth -= 1 if depth.positive?
         else
           return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner)
         end

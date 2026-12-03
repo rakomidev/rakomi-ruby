@@ -27,6 +27,8 @@ thread outlives the time limit of `Rakomi.discover`.
 - "Starts as a JSON object" means `{` after JSON whitespace only (space, tab, line feed, carriage return), as in
   every Rakomi SDK: a body starting with a form feed, vertical tab, NBSP, U+2028 or a byte order mark is not
   JSON and moves on (now tested).
+- The depth count of the scan never goes below zero, as in every Rakomi SDK: closing brackets before the opening
+  ones (`{}}}}` followed by `[[[[…`) can no longer hide how deep a document nests.
 
 ## 0.3.1
 

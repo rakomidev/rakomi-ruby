@@ -370,6 +370,13 @@ class DiscoverTest < Minitest::Test
     assert_stops_at_authorization_server(%({"a":#{"{\"b\":" * 100}), /nested too deep/)
   end
 
+  # The depth count never goes below zero: closing brackets before the opening ones cannot hide depth.
+  def test_extra_closing_brackets_cannot_hide_depth
+    [%({}#{"}" * 200}#{"[" * 101}), %({#{"]" * 200}#{"[" * 101}), %({"a":1#{"}]" * 300}#{"{\"b\":" * 101})].each do |body|
+      assert_stops_at_authorization_server(body, /nested too deep/)
+    end
+  end
+
   def test_a_deep_object_that_is_not_valid_utf8_moves_on
     body = +"{\"x\":\"\xFF\",\"a\":#{"[" * 200}"
     fake = as_fake(body)
