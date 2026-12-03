@@ -78,8 +78,9 @@ module Rakomi
     end
 
     # Characters never written as they are in an error message: controls (Cc, 0x7F and C1 included), format
-    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp).
-    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/
+    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp), unassigned code points (Cn,
+    # as of the Unicode version of the running Ruby; noncharacters included) and private use characters (Co).
+    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cn}\p{Co}]/
 
     # The value as it may appear in an error message: no user information, at most 80 characters, quoted and
     # escaped.
@@ -87,9 +88,14 @@ module Rakomi
       return "a #{value.class}" unless value.is_a?(String)
 
       text = value.b.sub(%r{\A([^:/?#]*://)[^/?#]*@}n, '\1').force_encoding(Encoding::UTF_8)
+      %("#{shorten(text)}")
+    end
+
+    # Text read from a document (a member name, for one) as it may appear in an error message: at most 80
+    # characters ("…" appended when cut) and escaped.
+    def shorten(text)
       cut = text.length > SHOWN_LENGTH
-      text = text[0, SHOWN_LENGTH] if cut
-      %("#{escape(text)}#{"…" if cut}")
+      "#{escape(cut ? text[0, SHOWN_LENGTH] : text)}#{"…" if cut}"
     end
 
     # Text read from a document or passed in as the issuer, safe to put in a message: a backslash and a double
@@ -177,23 +183,25 @@ module Rakomi
     def issuer_uri(issuer)
       raise ConfigurationError, MISSING_ISSUER if issuer.nil?
       raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
-      unless issuer.encoding.ascii_compatible? && issuer.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+      # Every check below reads the same text: the issuer as UTF-8, whatever encoding it was passed in.
+      text = issuer.dup.force_encoding(Encoding::UTF_8)
+      unless issuer.encoding.ascii_compatible? && text.valid_encoding?
         raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
       end
-      raise ConfigurationError, MISSING_ISSUER if issuer.strip.empty?
-      if issuer.match?(/[[:space:][:cntrl:]]/)
-        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
+      raise ConfigurationError, MISSING_ISSUER if text.strip.empty?
+      if text.match?(/[[:space:][:cntrl:]]/)
+        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(text)}"
       end
-      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(issuer)
-      raise ConfigurationError, "issuer must not carry a query or fragment" if issuer.match?(/[?#]/)
+      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(text)
+      raise ConfigurationError, "issuer must not carry a query or fragment" if text.match?(/[?#]/)
 
-      scheme, host = URLCheck.parse(issuer)
-      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}" unless scheme
+      scheme, host = URLCheck.parse(text)
+      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}" unless scheme
       if scheme == "http" && !URLCheck.loopback?(host)
-        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}"
+        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}"
       end
 
-      URI.parse(issuer)
+      URI.parse(text)
     end
 
     # Reads the metadata from the first discovery URL that answers HTTP 200 with a JSON object; that document
@@ -252,8 +260,8 @@ module Rakomi
     # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document. A body that
     # is not valid UTF-8, not valid JSON or not a JSON object is a DiscoveryError (the next URL is tried). A body
     # that starts as an object ("{" after whitespace) and, scanned before it is parsed (valid JSON or not), nests
-    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). An object with
-    # any member name, "\u0000" included, is read like any other.
+    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). A comment is
+    # not valid JSON. An object with any member name, "\u0000" included, is read like any other.
     def fetch_json(http, deadline, uri, what)
       status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
@@ -265,11 +273,10 @@ module Rakomi
       text = body.dup.force_encoding(Encoding::UTF_8)
       raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
 
-      if text.match?(OBJECT_START)
-        case prescan(text)
-        when :too_deep then raise Unreadable, "#{what} is nested too deep"
-        when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
-        end
+      case prescan(text, object: text.match?(OBJECT_START))
+      when :too_deep then raise Unreadable, "#{what} is nested too deep"
+      when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
+      when :comment then raise DiscoveryError, "#{what} is not valid JSON"
       end
 
       document = begin
@@ -296,42 +303,53 @@ module Rakomi
     rescue DeadlineExceeded
       raise
     rescue DiscoveryError => e
-      raise DiscoveryError, "#{what}: #{e.message}"
+      raise DiscoveryError, "#{what}: #{URLCheck.escape(e.message)}"
     end
 
-    # Scans a body before it is parsed: :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
-    # counted outside strings), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
-    # of a pair, otherwise nil. The rest of the body need not be valid JSON.
-    def prescan(text)
+    # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a
+    # "/" outside a string, which only a comment can start, is :comment (Ruby's JSON parser reads /* */ and //
+    # comments, and no option turns that off in every json version, so they are refused here). For a body that
+    # starts as an object (`object`): :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
+    # counted outside strings; the count never goes below zero, so extra closing brackets cannot hide depth) and
+    # :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half of a pair; both win over
+    # :comment, wherever they are. Otherwise nil. The rest of the body need not be valid JSON.
+    def prescan(text, object:)
       scanner = StringScanner.new(text)
       depth = 0
+      comment = false
       until scanner.eos?
-        next if scanner.skip(/[^"\[\]{}]+/)
+        next if scanner.skip(%r{[^"\[\]{}/]+})
 
         case scanner.getch
         when "{", "["
           depth += 1
-          return :too_deep if depth > MAX_DEPTH
+          return :too_deep if object && depth > MAX_DEPTH
         when "}", "]"
-          depth -= 1
+          depth -= 1 if depth.positive?
+        when "/"
+          return :comment unless object
+
+          comment = true
         else
-          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner)
+          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner) && object
         end
       end
-      nil
+      :comment if comment
     end
 
-    # Reads one string up to its closing quote (or the end of the body).
+    # Reads one string up to its closing quote (or the end of the body), whole; true when it holds a \u escape of
+    # an unpaired surrogate.
     def unpaired_surrogate_in_string?(scanner)
+      unpaired = false
       until scanner.eos?
         scanner.skip(/[^"\\]+/)
         break if scanner.skip(/"/)
         next if scanner.skip(SURROGATE_PAIR)
-        return true if scanner.check(SURROGATE)
 
+        unpaired = true if scanner.check(SURROGATE)
         scanner.skip(/\\.?/m)
       end
-      false
+      unpaired
     end
 
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the
@@ -358,7 +376,7 @@ module Rakomi
       configuration.each do |field, value|
         next unless field == "jwks_uri" || field.end_with?("_endpoint")
 
-        check_url(value, URLCheck.escape(field), what, loopback_issuer)
+        check_url(value, URLCheck.shorten(field), what, loopback_issuer)
       end
     end
 
@@ -368,7 +386,7 @@ module Rakomi
     end
 
     # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
-    # itself never appears in the error message; `field` comes escaped.
+    # itself never appears in the error message; `field` comes cut and escaped.
     def check_url(value, field, what, loopback_issuer)
       raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
       raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)

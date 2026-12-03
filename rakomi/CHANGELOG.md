@@ -22,6 +22,30 @@ thread outlives the time limit of `Rakomi.discover`.
   tested).
 - The `Rakomi::Discovery` returned is frozen through and through: the struct, its configuration and JWKS, and
   every array, hash and string in them.
+- The UTF-8 check runs before the scan, as in every Rakomi SDK: a body that is not valid UTF-8 moves on to the
+  next URL even when it also nests too deep or holds an unpaired surrogate escape (now tested).
+- "Starts as a JSON object" means `{` after JSON whitespace only (space, tab, line feed, carriage return), as in
+  every Rakomi SDK: a body starting with a form feed, vertical tab, NBSP, U+2028 or a byte order mark is not
+  JSON and moves on (now tested).
+- The depth count of the scan never goes below zero, as in every Rakomi SDK: closing brackets before the opening
+  ones (`{}}}}` followed by `[[[[…`) can no longer hide how deep a document nests.
+- Error messages also escape unassigned code points (Unicode category Cn, as of the Unicode version of the
+  running Ruby; noncharacters such as U+FFFF included) and private use characters (Co), as every Rakomi SDK does.
+- A document holding a `/* */` or `//` comment (anywhere, before or after the object included) is not valid
+  JSON and moves on to the next URL. Ruby's JSON parser reads comments and no option turns that off in every
+  json version, so the scan refuses any `/` outside a string. Before, such a document was read, and a comment
+  could hide brackets or a string from the scan. A comment does not hide a depth or an unpaired surrogate escape
+  that stops discovery.
+- The name of a `*_endpoint` member in an error message is cut to 80 characters (`…` appended), like the other
+  values from a document, as well as escaped.
+- The message of a `Rakomi::DiscoveryError` raised by the transport (a caller's own included), which may quote
+  the requested URL or the `jwks_uri` of the document, is escaped like the rest of the error message.
+- `Rakomi::Deadline#run` defers an interrupt of its caller (`Thread#kill`, `Thread#raise`, `Timeout`) from
+  starting the worker until it holds it, and while it kills it: an interrupt right after the worker started no
+  longer leaves it running.
+- The issuer passed in is checked as UTF-8 by every check, whatever its encoding: the UTF-8 check, the blank
+  check and the space and control character check read the same text, so a binary or ISO-8859-1 issuer holding
+  NBSP, NEL or U+2028 is refused as not a valid URL, like a UTF-8 one.
 
 ## 0.3.1
 

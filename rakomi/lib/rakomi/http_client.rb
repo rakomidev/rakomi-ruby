@@ -39,19 +39,26 @@ module Rakomi
     # killed and Rakomi::DiscoveryError is raised at once, even if the worker is stuck in a call that cannot be
     # interrupted (a name lookup, a server sending its headers one byte at a time). Returns the block's value or
     # raises what the block raised. However #run ends (the caller's thread interrupted or killed while it waits
-    # included), the worker does not outlive it.
+    # included), the worker does not outlive it: an interrupt of the caller is let in only while it waits, never
+    # between starting the worker and holding it.
     def run(&block)
       check!
-      worker = Thread.new do
-        Thread.current.report_on_exception = false
-        Thread.current.name = WORKER_NAME
-        block.call
+      Thread.handle_interrupt(Object => :never) do
+        worker = Thread.new do
+          Thread.current.report_on_exception = false
+          Thread.current.name = WORKER_NAME
+          # A new thread inherits the deferral of the thread that starts it; the block runs interruptible.
+          Thread.handle_interrupt(Object => :immediate, &block)
+        end
+        begin
+          Thread.handle_interrupt(Object => :immediate) do
+            return worker.value if worker.join(left)
+          end
+          raise DeadlineExceeded, message
+        ensure
+          worker.kill if worker.alive?
+        end
       end
-      return worker.value if worker.join(left)
-
-      raise DeadlineExceeded, message
-    ensure
-      worker.kill if worker&.alive?
     end
 
     private

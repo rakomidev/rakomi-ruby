@@ -370,6 +370,13 @@ class DiscoverTest < Minitest::Test
     assert_stops_at_authorization_server(%({"a":#{"{\"b\":" * 100}), /nested too deep/)
   end
 
+  # The depth count never goes below zero: closing brackets before the opening ones cannot hide depth.
+  def test_extra_closing_brackets_cannot_hide_depth
+    [%({}#{"}" * 200}#{"[" * 101}), %({#{"]" * 200}#{"[" * 101}), %({"a":1#{"}]" * 300}#{"{\"b\":" * 101})].each do |body|
+      assert_stops_at_authorization_server(body, /nested too deep/)
+    end
+  end
+
   def test_a_deep_object_that_is_not_valid_utf8_moves_on
     body = +"{\"x\":\"\xFF\",\"a\":#{"[" * 200}"
     fake = as_fake(body)
@@ -377,6 +384,30 @@ class DiscoverTest < Minitest::Test
     assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
   end
 
+  # The UTF-8 check runs before the scan: a body that is not valid UTF-8 moves on even when the scan alone would
+  # stop discovery (too deep, unpaired surrogate escape), whichever comes first in the body.
+  # Only JSON whitespace (space, tab, line feed, carriage return) may come before the "{" of an object. A body
+  # starting with any other space (form feed, vertical tab, NBSP, U+2028, a byte order mark) is not JSON: it moves
+  # on, however deep it nests.
+  def test_only_json_whitespace_may_come_before_an_object
+    ["\f", "\v", "\u00A0", "\u2028", "\u3000", "\uFEFF", "\u0085"].each do |space|
+      body = "#{space}#{nested_object(200)}"
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body[0].inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body[0].inspect
+    end
+    assert_stops_at_authorization_server(" \t\n\r#{nested_object(200)}", /nested too deep/)
+  end
+
+  def test_the_utf8_check_runs_before_the_scan
+    [+"{\"a\":\"\\ud800\",\"x\":\"\xFF\"}", +"{\"x\":\"\xFF\",\"a\":\"\\udc00\"}",
+     +"{\"a\":#{"[" * 200}\"\xC3\"", +"\xFF{\"a\":#{"[" * 200}"].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body.inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body.inspect
+    end
+  end
+  
   def test_an_object_with_an_unpaired_surrogate_escape_stops_discovery
     [%({"a":"\\ud800"}), %({"a":"\\uDBFF"}), %({"a":"\\udc00"}), %({"\\ud800":1}), %({"a":"x\\ud800y"}),
      %({"a":"\\ud800\\u0041"}), %({"a":"\\udc00\\ud800"}), %({"a":"\\ud800\\ud800"}), %({"a":"\\ud800),
@@ -427,6 +458,34 @@ class DiscoverTest < Minitest::Test
   def test_a_jwks_nested_too_deep_stops_discovery
     fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, nested_object(200)])
     assert_refused(/jwks is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
+  end
+
+  # JSON has no comments. Ruby's JSON parser reads /* */ and // comments, so a document holding one, before,
+  # inside or after the object, is refused as not valid JSON and the next URL is tried, as in the other Rakomi
+  # SDKs. A "/" inside a string is no comment.
+  def test_a_document_with_a_comment_is_not_valid_json_and_moves_on
+    metadata = JSON.generate(as_metadata)
+    [metadata.sub("{", "{/* c */"), metadata.sub("{", "{// c\n"), "/* c */#{metadata}", "// c\n#{metadata}",
+     "#{metadata}/* c */", "#{metadata}\n// c", metadata.sub(",", ",/*\"*/"),
+     %({/* " */"a":#{"[" * 200}"}), metadata.sub(",", " / ,")].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+    fake = FakeHTTP.new(AS_URL => [200, "{}/**/"], CONFIG_URL => [200, "[]//"])
+    assert_refused(/openid-configuration at .* is not valid JSON/) { Rakomi.discover(ISSUER, http: fake) }
+
+    body = JSON.generate(as_metadata("note" => "/* not a comment */ // nor this"))
+    fake = as_fake(body)
+    assert_equal "/* not a comment */ // nor this", Rakomi.discover(ISSUER, http: fake).configuration["note"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+  end
+
+  # A comment does not hide the depth or an unpaired surrogate escape of a document that starts as an object.
+  def test_a_comment_does_not_hide_what_stops_discovery
+    assert_stops_at_authorization_server(%({/* c */"a":#{"[" * 200}), /nested too deep/)
+    assert_stops_at_authorization_server(%({"a":#{"[" * 200}/* c */), /nested too deep/)
+    assert_stops_at_authorization_server(%({// c\n"a":"\\ud800"}), /unpaired surrogate escape/)
   end
 
   def test_malformed_json_starting_as_an_object_moves_on
@@ -534,11 +593,14 @@ class DiscoverTest < Minitest::Test
     assert_operator error.message.length, :<, 300
   end
 
-  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls) and line or paragraph separators
-  # from the document or the issuer are written as escapes, never as they are.
+  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls), line or paragraph separators,
+  # unassigned code points (Cn, noncharacters included) and private use characters (Co) from the document or the
+  # issuer are written as escapes, never as they are.
   UNSAFE_CHARACTERS = { "\u007F" => '\u007F', "\u0085" => '\u0085', "\u009B" => '\u009B', "\u202E" => '\u202E',
                         "\u2028" => '\u2028', "\u2029" => '\u2029', "\u0000" => '\u0000', "\e" => '\u001B',
-                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}' }.freeze
+                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}', "\u0378" => '\u0378',
+                        "\uFFFF" => '\uFFFF', "\u{50000}" => '\u{50000}', "\uE000" => '\uE000',
+                        "\u{F0000}" => '\u{F0000}', "\u{10FFFD}" => '\u{10FFFD}' }.freeze
 
   def assert_escaped(message, raw, escaped)
     refute_includes message, raw, escaped
@@ -564,6 +626,16 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  # A member name is cut to 80 characters like any other value from the document, then escaped.
+  def test_a_long_field_name_is_cut_and_escaped
+    name = "#{"\u202E" * 10}#{"a" * 300}_endpoint"
+    fake = as_fake(as_metadata(name => 1))
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: fake) }
+    assert_includes error.message, "#{'\u202E' * 10}#{"a" * 70}… must be a string"
+    refute_includes error.message, "\u202E"
+    refute_includes error.message, "_endpoint"
+  end
+
   def test_escapes_unsafe_characters_of_the_issuer_passed_in
     UNSAFE_CHARACTERS.each do |raw, escaped|
       fake = http
@@ -571,6 +643,19 @@ class DiscoverTest < Minitest::Test
       assert_escaped error.message, raw, escaped
       assert_empty fake.requested
     end
+  end
+
+  # The issuer is checked as UTF-8 whatever its encoding: a space or control character hidden in a binary or
+  # ISO-8859-1 string is found by the same check as in a UTF-8 one.
+  def test_an_issuer_in_another_encoding_is_checked_as_utf8
+    ["\xC2\xA0", "\xC2\x85", "\xE2\x80\xA8", "\t"].each do |raw|
+      [Encoding::BINARY, Encoding::ISO_8859_1, Encoding::UTF_8].each do |encoding|
+        assert_issuer_refused(+"#{ISSUER}#{raw}x".force_encoding(encoding), /issuer is not a valid URL/)
+      end
+    end
+    assert_issuer_refused(+" \t".b, /issuer is required/)
+    fake = http
+    assert_equal ISSUER, Rakomi.discover(ISSUER.b, http: fake).issuer
   end
 
   def test_escapes_an_issuer_that_is_not_valid_utf8
@@ -642,6 +727,25 @@ class DiscoverTest < Minitest::Test
   def test_a_jwks_over_1_mib_is_refused
     keys = { "keys" => [jwks["keys"].first.merge("n" => "A" * Rakomi::HTTPClient::MAX_BODY_BYTES)] }
     assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
+  end
+
+  # A transport error may quote the URL it requested, the jwks_uri of the document included: its message is
+  # escaped too.
+  def test_a_transport_error_message_is_escaped
+    config = JSON.generate(configuration)
+    transport = Object.new
+    transport.define_singleton_method(:get) do |uri|
+      raise Rakomi::DiscoveryError, "cannot reach #{uri}\u202E\u0085\n\u2028x" unless uri.to_s == CONFIG_URL
+
+      [200, config]
+    end
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert_includes error.message, "jwks: cannot reach #{JWKS_URL}\\u202E\\u0085\\u000A\\u2028x"
+    ["\u202E", "\u0085", "\n", "\u2028"].each { |raw| refute_includes error.message, raw }
+
+    transport.define_singleton_method(:get) { |uri| raise Rakomi::DiscoveryError, "down: #{uri}\u202E" }
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert_match(/openid-configuration at .*: down: .*\\u202E\z/, error.message)
   end
 
   def test_a_transport_answer_of_the_wrong_shape_is_refused
@@ -952,6 +1056,42 @@ class HTTPClientTest < Minitest::Test
     worker = workers.pop
     caller.kill.join
     assert_no_worker_survives([worker])
+  end
+
+  # Holds a thread that has just started another one, before it can keep a reference to it, when the starting
+  # thread asks for it with Thread.current[:hold_after_start].
+  module HoldAfterStart
+    def new(*args, &block)
+      started = super
+      if Thread.current[:hold_after_start]
+        Thread.current[:hold_after_start] = false
+        Thread.current[:held] << started
+        Kernel.sleep 0.3
+      end
+      started
+    end
+  end
+  Thread.singleton_class.prepend(HoldAfterStart)
+
+  # The caller interrupted (killed, or raised in like Rack::Timeout does) right after the worker starts, before
+  # #run holds it: the worker still does not outlive #run.
+  def test_no_worker_survives_an_interrupt_right_after_it_starts
+    caller_error = Class.new(StandardError)
+    [->(thread) { thread.kill }, ->(thread) { thread.raise(caller_error, "interrupted") }].each do |interrupt|
+      held = Queue.new
+      caller = Thread.new do
+        Thread.current.report_on_exception = false
+        Thread.current[:held] = held
+        Thread.current[:hold_after_start] = true
+        Rakomi::Deadline.new(5).run { sleep 5 }
+      rescue caller_error
+        nil
+      end
+      worker = held.pop
+      interrupt.call(caller)
+      assert caller.join(2), "the caller did not end"
+      assert_no_worker_survives([worker])
+    end
   end
 
   # The built-in transport runs each request under the deadline once: one worker per request, none left after
