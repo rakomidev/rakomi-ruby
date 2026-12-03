@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.1
+
+Security: the time limit of `Rakomi.discover` covers each request from start to end, and a caller's own
+transport gets the same limits as the built-in one.
+
+- `timeout` now bounds each request as a whole: name lookup, connect, TLS handshake, headers and body. Before,
+  the limit applied to each connect and each read separately, so a server sending its headers or its body a few
+  bytes at a time was never cut off. Each request runs in a worker thread that is killed when the time is up.
+- A transport passed as `http:` runs under the same time limit, its body is refused when it is larger than
+  1 MiB, and an answer that is not `[Integer, String]` is refused. The README and the YARD of `Rakomi.discover`
+  describe what such a transport must do: not follow redirects, verify TLS certificates, raise
+  `Rakomi::DiscoveryError` on failure.
+- `Net::HTTPBadResponse`, `Net::HTTPHeaderSyntaxError`, `Net::ProtocolError`, `Zlib` and OpenSSL errors from the
+  built-in transport are raised as `Rakomi::DiscoveryError` instead of as they are. A body shorter than its
+  `Content-Length` is a failed request.
+- Requests send `Accept-Encoding: identity`; a compressed body is never inflated.
+- Tests: `127.0.0.1.evil.com`, `localhost.evil.com` and `[::ffff:127.0.0.1]` are not loopback hosts.
+
 ## 0.3.0
 
 Security: `Rakomi.discover` checks every field of a document it reads, and the whole call has one time limit.
