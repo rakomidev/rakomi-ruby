@@ -253,8 +253,8 @@ module Rakomi
     # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document. A body that
     # is not valid UTF-8, not valid JSON or not a JSON object is a DiscoveryError (the next URL is tried). A body
     # that starts as an object ("{" after whitespace) and, scanned before it is parsed (valid JSON or not), nests
-    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). An object with
-    # any member name, "\u0000" included, is read like any other.
+    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). A comment is
+    # not valid JSON. An object with any member name, "\u0000" included, is read like any other.
     def fetch_json(http, deadline, uri, what)
       status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
@@ -266,11 +266,10 @@ module Rakomi
       text = body.dup.force_encoding(Encoding::UTF_8)
       raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
 
-      if text.match?(OBJECT_START)
-        case prescan(text)
-        when :too_deep then raise Unreadable, "#{what} is nested too deep"
-        when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
-        end
+      case prescan(text, object: text.match?(OBJECT_START))
+      when :too_deep then raise Unreadable, "#{what} is nested too deep"
+      when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
+      when :comment then raise DiscoveryError, "#{what} is not valid JSON"
       end
 
       document = begin
@@ -300,39 +299,50 @@ module Rakomi
       raise DiscoveryError, "#{what}: #{e.message}"
     end
 
-    # Scans a body before it is parsed: :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
-    # counted outside strings; the count never goes below zero, so extra closing brackets cannot hide depth), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
-    # of a pair, otherwise nil. The rest of the body need not be valid JSON.
-    def prescan(text)
+    # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a
+    # "/" outside a string, which only a comment can start, is :comment (Ruby's JSON parser reads /* */ and //
+    # comments, and no option turns that off in every json version, so they are refused here). For a body that
+    # starts as an object (`object`): :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
+    # counted outside strings; the count never goes below zero, so extra closing brackets cannot hide depth) and
+    # :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half of a pair; both win over
+    # :comment, wherever they are. Otherwise nil. The rest of the body need not be valid JSON.
+    def prescan(text, object:)
       scanner = StringScanner.new(text)
       depth = 0
+      comment = false
       until scanner.eos?
-        next if scanner.skip(/[^"\[\]{}]+/)
+        next if scanner.skip(%r{[^"\[\]{}/]+})
 
         case scanner.getch
         when "{", "["
           depth += 1
-          return :too_deep if depth > MAX_DEPTH
+          return :too_deep if object && depth > MAX_DEPTH
         when "}", "]"
           depth -= 1 if depth.positive?
+        when "/"
+          return :comment unless object
+
+          comment = true
         else
-          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner)
+          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner) && object
         end
       end
-      nil
+      :comment if comment
     end
 
-    # Reads one string up to its closing quote (or the end of the body).
+    # Reads one string up to its closing quote (or the end of the body), whole; true when it holds a \u escape of
+    # an unpaired surrogate.
     def unpaired_surrogate_in_string?(scanner)
+      unpaired = false
       until scanner.eos?
         scanner.skip(/[^"\\]+/)
         break if scanner.skip(/"/)
         next if scanner.skip(SURROGATE_PAIR)
-        return true if scanner.check(SURROGATE)
 
+        unpaired = true if scanner.check(SURROGATE)
         scanner.skip(/\\.?/m)
       end
-      false
+      unpaired
     end
 
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the

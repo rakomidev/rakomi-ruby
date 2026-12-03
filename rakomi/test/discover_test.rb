@@ -460,6 +460,34 @@ class DiscoverTest < Minitest::Test
     assert_refused(/jwks is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
   end
 
+  # JSON has no comments. Ruby's JSON parser reads /* */ and // comments, so a document holding one, before,
+  # inside or after the object, is refused as not valid JSON and the next URL is tried, as in the other Rakomi
+  # SDKs. A "/" inside a string is no comment.
+  def test_a_document_with_a_comment_is_not_valid_json_and_moves_on
+    metadata = JSON.generate(as_metadata)
+    [metadata.sub("{", "{/* c */"), metadata.sub("{", "{// c\n"), "/* c */#{metadata}", "// c\n#{metadata}",
+     "#{metadata}/* c */", "#{metadata}\n// c", metadata.sub(",", ",/*\"*/"),
+     %({/* " */"a":#{"[" * 200}"}), metadata.sub(",", " / ,")].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+    fake = FakeHTTP.new(AS_URL => [200, "{}/**/"], CONFIG_URL => [200, "[]//"])
+    assert_refused(/openid-configuration at .* is not valid JSON/) { Rakomi.discover(ISSUER, http: fake) }
+
+    body = JSON.generate(as_metadata("note" => "/* not a comment */ // nor this"))
+    fake = as_fake(body)
+    assert_equal "/* not a comment */ // nor this", Rakomi.discover(ISSUER, http: fake).configuration["note"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+  end
+
+  # A comment does not hide the depth or an unpaired surrogate escape of a document that starts as an object.
+  def test_a_comment_does_not_hide_what_stops_discovery
+    assert_stops_at_authorization_server(%({/* c */"a":#{"[" * 200}), /nested too deep/)
+    assert_stops_at_authorization_server(%({"a":#{"[" * 200}/* c */), /nested too deep/)
+    assert_stops_at_authorization_server(%({// c\n"a":"\\ud800"}), /unpaired surrogate escape/)
+  end
+
   def test_malformed_json_starting_as_an_object_moves_on
     ["{", %({"issuer": ), "{]", %({"issuer":#{JSON.generate(ISSUER)}}x)].each do |body|
       fake = as_fake(body)

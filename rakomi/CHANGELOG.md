@@ -31,6 +31,11 @@ thread outlives the time limit of `Rakomi.discover`.
   ones (`{}}}}` followed by `[[[[…`) can no longer hide how deep a document nests.
 - Error messages also escape unassigned code points (Unicode category Cn, as of the Unicode version of the
   running Ruby; noncharacters such as U+FFFF included) and private use characters (Co), as every Rakomi SDK does.
+- A document holding a `/* */` or `//` comment (anywhere, before or after the object included) is not valid
+  JSON and moves on to the next URL. Ruby's JSON parser reads comments and no option turns that off in every
+  json version, so the scan refuses any `/` outside a string. Before, such a document was read, and a comment
+  could hide brackets or a string from the scan. A comment does not hide a depth or an unpaired surrogate escape
+  that stops discovery.
 
 ## 0.3.1
 
