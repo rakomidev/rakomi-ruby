@@ -228,6 +228,34 @@ class StrategyTest < Minitest::Test
     Rakomi::HTTPClient.singleton_class.send(:remove_method, :original_new)
   end
 
+  def failing_discovery
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |_issuer, **|
+      raise Rakomi::DiscoveryError, "openid-configuration answered HTTP 503"
+    end
+  end
+
+  def assert_discovery_failed
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal "/auth/failure", location.path
+    assert_equal "discovery_failed", URI.decode_www_form(location.query).to_h["message"]
+    assert_kind_of Rakomi::DiscoveryError, last_request.env["omniauth.error"]
+  end
+
+  def test_a_failed_discovery_fails_the_callback
+    failing_discovery
+    get "/auth/rakomi/callback", { "code" => "c", "state" => "s" },
+        "rack.session" => { "omniauth.state" => "s", "omniauth.pkce.verifier" => "v" }
+    assert_discovery_failed
+  end
+
+  def test_a_failed_discovery_fails_the_logout
+    failing_discovery
+    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    assert_discovery_failed
+  end
+
   def test_the_token_request_form_encodes_the_client_credentials
     seen = []
     stubs = Faraday::Adapter::Test::Stubs.new do |stub|
