@@ -662,6 +662,34 @@ class StrategyTest < Minitest::Test
     end
   end
 
+  # A request that defers an interrupt around the cache (Thread.handle_interrupt(... => :never)) keeps it
+  # deferred while the discovery it runs is in progress: the discovery ends, is kept, and the interrupt comes in
+  # only when the request's own deferral ends.
+  def test_the_discovering_request_keeps_its_own_interrupt_deferral
+    started = Queue.new
+    release = Queue.new
+    calls = with_held_first_discover(started, release)
+    inside = Queue.new
+    leader = Thread.new do
+      Thread.current.report_on_exception = false
+      Thread.handle_interrupt(LeaderTimeout => :never) { inside << OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+      :not_interrupted
+    rescue LeaderTimeout
+      :interrupted_after_its_deferral
+    end
+    started.pop
+    leader.raise(LeaderTimeout)
+    release << :go
+    assert leader.join(5), "the discovering request did not end"
+    assert_equal :interrupted_after_its_deferral, leader.value
+    assert_equal 1, inside.size, "the discovery did not end inside the deferral"
+    discovery = inside.pop
+    assert_equal ISSUER, discovery.issuer
+    assert_same discovery, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_equal 1, calls.size
+    assert_empty cache_flights
+  end
+
   # A discovery that does not land within the wait limit is given up: the waiting request discovers in its place.
   def test_a_request_waits_a_bounded_time_and_then_discovers_itself
     cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
@@ -680,6 +708,30 @@ class StrategyTest < Minitest::Test
     assert_empty cache_flights
   ensure
     stuck&.kill&.join
+    cache.send(:alias_method, :wait_limit, :original_wait_limit)
+    cache.send(:remove_method, :original_wait_limit)
+  end
+
+  # A discovery that lands after a waiting request gave it up does not replace the newer one kept in its place.
+  def test_a_discovery_landing_after_it_was_given_up_is_not_kept
+    cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
+    cache.send(:alias_method, :original_wait_limit, :wait_limit)
+    cache.define_method(:wait_limit) { 0.2 }
+    started = Queue.new
+    release = Queue.new
+    calls = with_held_first_discover(started, release)
+    stale = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    started.pop
+    waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    assert waiter.join(5), "the waiting request hung"
+    release << :go
+    assert stale.join(5), "the given-up discovery did not end"
+    refute_same waiter.value, stale.value
+    assert_same waiter.value, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_equal 2, calls.size
+    assert_empty cache_flights
+  ensure
+    stale&.kill&.join
     cache.send(:alias_method, :wait_limit, :original_wait_limit)
     cache.send(:remove_method, :original_wait_limit)
   end
