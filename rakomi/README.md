@@ -74,7 +74,10 @@ of a text from the document or the issuer as an escape (`\u202E`, `\xFF`).
 `Rakomi.discover(issuer, http: transport)` replaces the built-in `net/http` transport. `transport.get(uri)` gets a
 `URI` and returns `[status, body]`, an `Integer` status and a `String` body. It must not follow redirects
 (return the 3xx as it is), must verify TLS certificates, must raise `Rakomi::DiscoveryError` when the request
-fails, and should stop reading a body larger than 1 MiB; discovery refuses a larger body anyway. Every `get`
+fails (any other `StandardError` counts as a failed request too), and should stop reading a body larger than
+1 MiB; discovery refuses a larger body anyway. The text of an error your transport raises is never shown, since
+it may quote the URL or its host: the error message of discovery names only the error's class (`request failed:
+Rakomi::DiscoveryError`), and your error is not kept as its `cause`. Every `get`
 runs in its own thread under the deadline of the call: when the time is up, discovery kills that thread and
 raises `Rakomi::DiscoveryError`.
 

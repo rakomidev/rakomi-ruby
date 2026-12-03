@@ -731,21 +731,38 @@ class DiscoverTest < Minitest::Test
 
   # A transport error may quote the URL it requested, the jwks_uri of the document included: its message is
   # escaped too.
-  def test_a_transport_error_message_is_escaped
-    config = JSON.generate(configuration)
-    transport = Object.new
-    transport.define_singleton_method(:get) do |uri|
-      raise Rakomi::DiscoveryError, "cannot reach #{uri}\u202E\u0085\n\u2028x" unless uri.to_s == CONFIG_URL
-
-      [200, config]
+  # An error of the caller's transport may quote the URL, its authority or its host (and anything a document
+  # put in them): its text never reaches the message, even escaped, and it is never kept as the cause.
+  def assert_no_part_of_the_url(error, url)
+    uri = URI.parse(url)
+    [url, uri.host, "#{uri.host}:#{uri.port}", uri.path, "secret", "\\u202E", "\u202E"].each do |part|
+      refute_includes error.message, part
     end
-    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
-    assert_includes error.message, "jwks: cannot reach #{JWKS_URL}\\u202E\\u0085\\u000A\\u2028x"
-    ["\u202E", "\u0085", "\n", "\u2028"].each { |raw| refute_includes error.message, raw }
+    assert_nil error.cause
+  end
 
-    transport.define_singleton_method(:get) { |uri| raise Rakomi::DiscoveryError, "down: #{uri}\u202E" }
-    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
-    assert_match(/openid-configuration at .*: down: .*\\u202E\z/, error.message)
+  def test_a_caller_transport_error_never_reaches_the_message
+    config = JSON.generate(configuration)
+    caller_error = Class.new(StandardError) { def self.name = "CallerTransportError" }
+    [Rakomi::DiscoveryError, caller_error, Rakomi.const_get(:DeadlineExceeded)].each do |error_class|
+      transport = Object.new
+      transport.define_singleton_method(:get) do |uri|
+        raise error_class, "cannot reach #{uri} (#{uri.host}:#{uri.port}) secret\u202E" unless uri.to_s == CONFIG_URL
+
+        [200, config]
+      end
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+      assert_equal "jwks: request failed: #{error_class.name}", error.message
+      assert_no_part_of_the_url(error, JWKS_URL)
+
+      transport.define_singleton_method(:get) { |uri| raise error_class, "down: #{uri} secret\u202E" }
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+      assert_match(/openid-configuration at .*: request failed: #{error_class.name}\z/, error.message)
+      # The request URL is shown once, by discovery itself; nothing of the caller's text follows it.
+      assert_equal 1, error.message.scan("api.rakomi.com").size
+      ["down:", "secret", "u202E"].each { |part| refute_includes error.message, part }
+      assert_nil error.cause
+    end
   end
 
   def test_a_transport_answer_of_the_wrong_shape_is_refused

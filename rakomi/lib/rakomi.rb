@@ -33,7 +33,9 @@ module Rakomi
   # return `[status, body]`, an Integer HTTP status and a String body, and it must:
   # - not follow redirects: a 3xx is returned as it is (discovery treats any status other than 200 as a failure);
   # - verify TLS certificates;
-  # - raise Rakomi::DiscoveryError when the request fails, so discovery can try the next URL;
+  # - raise Rakomi::DiscoveryError when the request fails, so discovery can try the next URL (any other
+  #   StandardError counts as a failed request too); the error's text is never shown, only its class, and it
+  #   is not kept as the cause, since it may quote the URL;
   # - stop reading a body larger than 1 MiB (discovery refuses such a body anyway, but only after it is read).
   # Each `get` runs in its own thread under the deadline of the call: when the time is up, discovery kills that
   # thread and raises Rakomi::DiscoveryError, so `get` must hold nothing a killed thread would leave behind.
