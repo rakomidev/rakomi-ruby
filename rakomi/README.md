@@ -1,6 +1,6 @@
 # rakomi
 
-Ruby client for [Rakomi](https://rakomi.com). Version 0.3.3 does one thing: discovery of a Rakomi issuer's
+Ruby client for [Rakomi](https://rakomi.com). Version 0.3.4 does one thing: discovery of a Rakomi issuer's
 metadata (RFC 8414 or OpenID Connect) and keys. It uses only the Ruby standard library (`net/http`, `json`).
 
 ## Install
