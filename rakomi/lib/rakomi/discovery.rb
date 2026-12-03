@@ -323,9 +323,10 @@ module Rakomi
       raise DiscoveryError, "#{what}: request failed: #{error_class_name(e)}", cause: nil
     end
 
-    # The name of an error's class, escaped like any other text (an anonymous class has no name).
+    # The name of an error's class, cut to 80 characters and escaped like any other text (an anonymous class has
+    # no name; a caller's class may name itself anything).
     def error_class_name(error)
-      URLCheck.escape(error.class.name || "an error of an anonymous class")
+      URLCheck.shorten(error.class.name || "an error of an anonymous class")
     end
 
     # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a

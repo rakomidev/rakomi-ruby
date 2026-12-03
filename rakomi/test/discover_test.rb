@@ -763,6 +763,19 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  # The class name of a caller's error is caller text too: cut to 80 characters ("…" appended) and escaped.
+  def test_a_long_class_name_of_a_caller_transport_error_is_cut
+    long_name = "#{"E" * 100}\u202E"
+    caller_error = Class.new(StandardError)
+    caller_error.define_singleton_method(:name) { long_name }
+    transport = Object.new
+    transport.define_singleton_method(:get) { |_uri| raise caller_error }
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert error.message.end_with?(": request failed: #{"E" * 80}…"), error.message
+    ["\\u202E", "\u202E"].each { |part| refute_includes error.message, part }
+    assert_nil error.cause
+  end
+
   def test_a_transport_answer_of_the_wrong_shape_is_refused
     [[200, nil], ["200", "{}"], nil].each do |answer|
       fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => answer)
