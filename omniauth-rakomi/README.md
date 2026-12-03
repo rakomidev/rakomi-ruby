@@ -48,7 +48,9 @@ whole discovery (see the [`rakomi` README](../rakomi/README.md)). When discovery
 logout request fails with the OmniAuth failure message `discovery_failed`. A successful discovery is kept per
 issuer for 5 minutes (`OmniAuth::Rakomi::DiscoveryCache::TTL`, at most 32 issuers), so a new signing key is used
 at most 5 minutes after the issuer publishes it; a failed one is not kept. Requests that find no kept discovery
-for the same issuer at the same time share one discovery and its result or error.
+for the same issuer at the same time share one discovery and its result or error. A request timeout or a killed
+thread (`Rack::Timeout`, `Thread#raise`, `Thread#kill`) that hits the request running it still ends it, so the
+others wake up and discover again; none waits longer than 15 seconds (`OmniAuth::Rakomi::DiscoveryCache::WAIT_LIMIT`).
 
 `issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
 own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that
