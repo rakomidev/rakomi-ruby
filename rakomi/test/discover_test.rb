@@ -932,6 +932,65 @@ class HTTPClientTest < Minitest::Test
     end
   end
 
+  OPEN_TIMEOUT_TEXT = "Failed to open TCP connection to api.rakomi.com:443 (execution expired)"
+
+  def assert_no_cause_and_no_host(error)
+    assert_nil error.cause
+    ["api.rakomi.com", ":443"].each { |part| refute_includes error.message, part }
+  end
+
+  # The worker wins the race: its connect times out just as the deadline passes. The timeout error it raises
+  # keeps no Net::OpenTimeout (whose text names host:port) as its cause.
+  def test_a_timeout_raised_by_the_worker_keeps_no_cause
+    deadline = Rakomi::Deadline.new(5)
+    expire = lambda do |*_args, **_kwargs|
+      deadline.instance_variable_set(:@at, Rakomi::Deadline.now - 1)
+      raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT
+    end
+    with_net_http_start(expire) do
+      error = assert_raises(Rakomi.const_get(:DeadlineExceeded)) do
+        Rakomi::HTTPClient.new(deadline: deadline).get(URI("https://api.rakomi.com/x"))
+      end
+      assert_match(/\Adiscovery timed out after 5 s\z/, error.message)
+      assert_no_cause_and_no_host(error)
+    end
+  end
+
+  # The waiting thread wins the race; it may itself be inside a rescue of the caller's, whose error is not kept.
+  def test_a_timeout_raised_by_the_waiting_thread_keeps_no_cause
+    with_net_http_start(->(*_args, **_kwargs) { sleep 5 }) do
+      begin
+        raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT
+      rescue Net::OpenTimeout
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded)) do
+          Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.05)).get(URI("https://api.rakomi.com/x"))
+        end
+      end
+      assert_no_cause_and_no_host(error)
+    end
+  end
+
+  # A connect that times out with time left, or any other wrapped failure, keeps no cause either.
+  def test_a_wrapped_transport_failure_keeps_no_cause
+    [Net::OpenTimeout.new(OPEN_TIMEOUT_TEXT), SocketError.new("getaddrinfo: api.rakomi.com:443"),
+     Errno::ECONNREFUSED.new("connect(2) for \"api.rakomi.com\" port 443")].each do |raised|
+      with_net_http_start(->(*_args, **_kwargs) { raise raised }) do
+        error = assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI("https://api.rakomi.com/x")) }
+        assert_no_cause_and_no_host(error)
+      end
+    end
+  end
+
+  # Through Rakomi.discover with the built-in transport: neither the timeout nor the last failure keeps a cause.
+  def test_discover_with_the_built_in_transport_keeps_no_cause
+    with_net_http_start(->(*_args, **_kwargs) { raise Net::OpenTimeout, OPEN_TIMEOUT_TEXT }) do
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover("https://api.rakomi.com") }
+      assert_equal "openid-configuration at \"https://api.rakomi.com/.well-known/openid-configuration\": request timed out",
+                   error.message
+      assert_nil error.cause
+    end
+  end
+
   def test_refuses_a_non_positive_timeout
     [0, -1, "5", nil].each do |timeout|
       assert_raises(Rakomi::ConfigurationError, timeout.inspect) { Rakomi::Deadline.new(timeout) }
