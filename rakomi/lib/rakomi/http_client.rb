@@ -5,10 +5,37 @@ require "openssl"
 require "uri"
 
 module Rakomi
-  # Minimal HTTPS GET client on Net::HTTP: certificate verification on, no redirects followed,
-  # timeouts on every phase and a cap on the response size. Plain http only for a loopback host.
+  # The time left for one discovery call. Every request and every read waits at most the time left; once it is
+  # used up, discovery stops with Rakomi::DiscoveryError.
+  class Deadline
+    def initialize(seconds)
+      unless seconds.is_a?(Numeric) && seconds.positive?
+        raise ConfigurationError, "timeout must be a positive number of seconds"
+      end
+
+      @seconds = seconds
+      @at = Deadline.now + seconds
+    end
+
+    def self.now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    # Seconds left, never below zero.
+    def left
+      [@at - Deadline.now, 0].max
+    end
+
+    def check!
+      raise DeadlineExceeded, "discovery timed out after #{@seconds} s" unless left.positive?
+    end
+  end
+
+  # Minimal HTTPS GET client on Net::HTTP: certificate verification on, no redirects followed, every wait bounded
+  # by the discovery deadline and a cap on the response size, enforced while the body is read. Plain http only for
+  # a loopback host.
   class HTTPClient
-    DEFAULT_TIMEOUT = 5
+    DEFAULT_TIMEOUT = 10
     MAX_BODY_BYTES = 1_048_576
 
     # The hosts plain http is allowed for, for local development.
@@ -21,43 +48,49 @@ module Rakomi
       uri.is_a?(URI::HTTPS) || LOOPBACK_HOSTS.include?(uri.host.downcase)
     end
 
-    def initialize(open_timeout: DEFAULT_TIMEOUT, read_timeout: DEFAULT_TIMEOUT, max_body_bytes: MAX_BODY_BYTES)
-      @open_timeout = open_timeout
-      @read_timeout = read_timeout
+    def initialize(deadline: Deadline.new(DEFAULT_TIMEOUT), max_body_bytes: MAX_BODY_BYTES)
+      @deadline = deadline
       @max_body_bytes = max_body_bytes
     end
 
     # Returns [status, body] for an https URI, or an http URI on a loopback host.
     def get(uri)
-      raise DiscoveryError, "refusing a non-https URL: #{uri}" unless self.class.permitted?(uri)
+      raise DiscoveryError, "refusing a non-https URL" unless self.class.permitted?(uri)
 
+      @deadline.check!
       Net::HTTP.start(uri.hostname, uri.port, **connection_options(uri)) do |http|
         request = Net::HTTP::Get.new(uri)
         request["Accept"] = "application/json"
+        http.read_timeout = @deadline.left
         http.request(request) do |response|
-          return [response.code.to_i, read_body(response, uri)]
+          return [response.code.to_i, read_body(http, response)]
         end
       end
     rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
-      raise DiscoveryError, "timed out fetching #{uri}"
+      @deadline.check!
+      raise DiscoveryError, "request timed out"
     rescue OpenSSL::SSL::SSLError, SystemCallError, SocketError, IOError, EOFError => e
-      raise DiscoveryError, "could not fetch #{uri}: #{e.class}"
+      raise DiscoveryError, "request failed: #{e.class}"
     end
 
     private
 
     def connection_options(uri)
-      timeouts = { open_timeout: @open_timeout, read_timeout: @read_timeout, write_timeout: @read_timeout }
+      left = @deadline.left
+      timeouts = { open_timeout: left, read_timeout: left, write_timeout: left }
       return timeouts.merge(use_ssl: false) unless uri.is_a?(URI::HTTPS)
 
-      timeouts.merge(use_ssl: true, verify_mode: OpenSSL::SSL::VERIFY_PEER, ssl_timeout: @open_timeout)
+      timeouts.merge(use_ssl: true, verify_mode: OpenSSL::SSL::VERIFY_PEER, ssl_timeout: left)
     end
 
-    def read_body(response, uri)
+    def read_body(http, response)
       body = +""
       response.read_body do |chunk|
         body << chunk
-        raise DiscoveryError, "response from #{uri} exceeds #{@max_body_bytes} bytes" if body.bytesize > @max_body_bytes
+        raise DiscoveryError, "response exceeds #{@max_body_bytes} bytes" if body.bytesize > @max_body_bytes
+
+        @deadline.check!
+        http.read_timeout = @deadline.left
       end
       body
     end
