@@ -41,10 +41,16 @@ module OmniAuth
     # Rakomi.discover results by issuer, each kept for TTL seconds, so that a sign-in does not fetch the metadata
     # and the keys on every request. A failed discovery is not kept. At most MAX_ENTRIES issuers are kept; the
     # oldest goes first. Requests that miss the cache for the same issuer at the same time share one discovery:
-    # the first runs it, the others wait for its result or its error.
+    # the first runs it, the others wait for its result or its error. An interrupt of the discovering thread
+    # (Thread#kill, Thread#raise, Timeout, Rack::Timeout) reaches it only inside Rakomi.discover, so the shared
+    # discovery always ends and wakes the others; a request waits for it at most WAIT_LIMIT seconds and then
+    # discovers in its place.
     module DiscoveryCache
       TTL = 300
       MAX_ENTRIES = 32
+
+      # Seconds a request waits for another one's discovery: the time limit of Rakomi.discover and a margin.
+      WAIT_LIMIT = ::Rakomi::HTTPClient::DEFAULT_TIMEOUT + 5
 
       # One discovery in progress, shared by every request waiting for it.
       Flight = Struct.new(:done, :discovery, :error)
@@ -60,21 +66,26 @@ module OmniAuth
         # run once for all requests that ask at the same time.
         def fetch(issuer)
           loop do
-            flight, leader = @mutex.synchronize do
-              discovery, expires_at = @entries[issuer]
-              return discovery if discovery && expires_at > now
+            # From registering a flight to landing it, interrupts wait; lead lets them in only around discover.
+            flight = Thread.handle_interrupt(Object => :never) do
+              joined, leader = @mutex.synchronize do
+                discovery, expires_at = @entries[issuer]
+                return discovery if discovery && expires_at > now
 
-              if (running = @flights[issuer])
-                [running, false]
-              else
-                [@flights[issuer] = Flight.new(false), true]
+                if (running = @flights[issuer])
+                  [running, false]
+                else
+                  [@flights[issuer] = Flight.new(false), true]
+                end
               end
-            end
-            return discover(issuer, flight) if leader
+              return lead(issuer, joined) if leader
 
-            discovery = wait_for(flight)
+              joined
+            end
+            discovery = wait_for(issuer, flight)
             return discovery if discovery
-            # The discovering thread ended without a result or a Rakomi error (it was killed): try again.
+            # The discovering thread ended without a result or a Rakomi error (it was interrupted), or it took
+            # longer than WAIT_LIMIT: try again.
           end
         end
 
@@ -88,32 +99,52 @@ module OmniAuth
 
         private
 
-        def discover(issuer, flight)
-          discovery = ::Rakomi.discover(issuer)
-          @mutex.synchronize do
-            @entries.delete(issuer)
-            @entries.shift while @entries.size >= MAX_ENTRIES
-            @entries[issuer] = [discovery, now + TTL]
-            flight.discovery = discovery
-          end
-          discovery
+        # Runs the discovery of a flight. Called with interrupts deferred: they are let in only while
+        # Rakomi.discover runs, so the flight always lands.
+        def lead(issuer, flight)
+          Thread.handle_interrupt(Object => :immediate) { flight.discovery = ::Rakomi.discover(issuer) }
         rescue ::Rakomi::Error => e
           flight.error = e
           raise
         ensure
+          land(issuer, flight)
+        end
+
+        # Keeps the flight's discovery, if any, ends the flight and wakes the requests waiting for it.
+        def land(issuer, flight)
           @mutex.synchronize do
+            if flight.discovery
+              @entries.delete(issuer)
+              @entries.shift while @entries.size >= MAX_ENTRIES
+              @entries[issuer] = [flight.discovery, now + TTL]
+            end
             flight.done = true
             @flights.delete(issuer) if @flights[issuer].equal?(flight)
             @landed.broadcast
           end
         end
 
-        # The discovery the flight brought, or nil when it ended without one; raises a copy of its Rakomi error.
-        def wait_for(flight)
-          @mutex.synchronize { @landed.wait(@mutex) until flight.done }
+        # The discovery the flight brought, or nil when it ended without one or did not land within wait_limit
+        # seconds (then it is dropped, so the next request discovers again); raises a copy of its Rakomi error.
+        def wait_for(issuer, flight)
+          give_up_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait_limit
+          @mutex.synchronize do
+            until flight.done
+              left = give_up_at - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if left <= 0
+                @flights.delete(issuer) if @flights[issuer].equal?(flight)
+                return nil
+              end
+              @landed.wait(@mutex, left)
+            end
+          end
           raise flight.error.class, flight.error.message if flight.error
 
           flight.discovery
+        end
+
+        def wait_limit
+          WAIT_LIMIT
         end
       end
     end

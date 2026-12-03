@@ -5,7 +5,11 @@
 - Requires `rakomi` 0.3.2: escaped error messages, no request thread left after the discovery time limit, a
   JSON object nested too deep stops discovery, and a frozen discovery result.
 - Requests that miss the discovery cache for the same issuer at the same time share one discovery instead of
-  running one each; its error is raised to each of them and is not kept.
+  running one each; its error is raised to each of them and is not kept. An interrupt of the request running it
+  (`Rack::Timeout`, `Thread#raise`, `Thread#kill`) is let in only while `Rakomi.discover` runs, so the shared
+  discovery always ends and wakes the others, which then discover again; a request waits for another one's
+  discovery at most `DiscoveryCache::WAIT_LIMIT` (15) seconds and then discovers itself. Tests interrupt the
+  discovering request before, during and after `Rakomi.discover`.
 - The `JSON::JWK::Set` built from the shared discovery is frozen through and through; a test verifies an
   `id_token` against it.
 - An `issuer` option that is not valid UTF-8 raises `OmniAuth::Rakomi::ConfigurationError`.

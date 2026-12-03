@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "rack/test"
 require "socket"
+require "delegate"
 require "omniauth-rakomi"
 
 # A plain-http server on 127.0.0.1 that answers every request with the block's raw response and records what it
@@ -553,6 +554,134 @@ class StrategyTest < Minitest::Test
     leader.kill.join
     assert_equal ISSUER, waiter.value.issuer
     assert_equal 2, calls.size
+  end
+
+  # The cache's mutex, wrapped so that a test can hold the discovering thread at one of its lock points and
+  # interrupt it there. `stop_at` is [n, :before | :after]: the n-th lock taken by the thread marked :leader.
+  class HeldMutex < SimpleDelegator
+    def initialize(mutex, stop_at, reached)
+      super(mutex)
+      @stop_at = stop_at
+      @reached = reached
+      @calls = 0
+    end
+
+    def synchronize(&block)
+      hold(:before)
+      result = __getobj__.synchronize(&block)
+      hold(:after)
+      result
+    end
+
+    private
+
+    def hold(point)
+      return unless Thread.current[:leader]
+
+      @calls += 1 if point == :before
+      return unless [@calls, point] == @stop_at
+
+      @reached << point
+      Kernel.sleep 0.2
+    end
+  end
+
+  def with_held_cache_mutex(stop_at, reached)
+    cache = OmniAuth::Rakomi::DiscoveryCache
+    mutex = cache.instance_variable_get(:@mutex)
+    cache.instance_variable_set(:@mutex, HeldMutex.new(mutex, stop_at, reached))
+    yield
+  ensure
+    cache.instance_variable_set(:@mutex, mutex)
+  end
+
+  def cache_flights
+    OmniAuth::Rakomi::DiscoveryCache.instance_variable_get(:@flights)
+  end
+
+  # A discovery whose first run waits for `release` (nil: forever) after reporting on `started`.
+  def with_held_first_discover(started, release = nil)
+    calls = Queue.new
+    first = true
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      calls << issuer
+      if first
+        first = false
+        started << :discover
+        release ? release.pop : sleep
+      end
+      test.discovery_for(issuer)
+    end
+    calls
+  end
+
+  class LeaderTimeout < StandardError; end
+
+  # The discovering thread is interrupted (killed, or raised in like Rack::Timeout does) before Rakomi.discover,
+  # inside it, or in its ensure before the flight lands: the waiting request does not hang, it discovers again,
+  # and a later request succeeds.
+  {
+    "before_discover" => [1, :after],
+    "during_discover" => nil,
+    "in_ensure_before_landing" => [2, :before]
+  }.each do |name, stop_at|
+    { "killed" => ->(thread) { thread.kill }, "raised" => ->(thread) { thread.raise(LeaderTimeout) } }
+      .each do |how, interrupt|
+      define_method(:"test_a_leader_#{how}_#{name}_does_not_hang_the_waiting_requests") do
+        reached = Queue.new
+        release = Queue.new
+        calls = with_held_first_discover(reached, release)
+        with_held_cache_mutex(stop_at || [0, :none], reached) do
+          leader = Thread.new do
+            Thread.current.report_on_exception = false
+            Thread.current[:leader] = true
+            OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+          rescue LeaderTimeout
+            nil
+          end
+          reached.pop
+          waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+          sleep 0.01 until waiter.stop?
+          # In the ensure the lock point comes after discover, which waits for release.
+          if stop_at == [2, :before]
+            release << :go
+            reached.pop
+          end
+          interrupt.call(leader)
+          release << :go
+          assert leader.join(5), "the interrupted leader did not end"
+          assert waiter.join(5), "the waiting request hung"
+          assert_equal ISSUER, waiter.value.issuer
+          assert_empty cache_flights
+          assert_equal ISSUER, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER).issuer
+          assert_operator calls.size, :<=, 2
+        end
+      end
+    end
+  end
+
+  # A discovery that does not land within the wait limit is given up: the waiting request discovers in its place.
+  def test_a_request_waits_a_bounded_time_and_then_discovers_itself
+    cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
+    cache.send(:alias_method, :original_wait_limit, :wait_limit)
+    cache.define_method(:wait_limit) { 0.2 }
+    assert_equal OmniAuth::Rakomi::DiscoveryCache::WAIT_LIMIT, Rakomi::HTTPClient::DEFAULT_TIMEOUT + 5
+    started = Queue.new
+    calls = with_held_first_discover(started)
+    stuck = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    started.pop
+    waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    assert waiter.join(5), "the waiting request hung"
+    assert_equal ISSUER, waiter.value.issuer
+    assert_equal 2, calls.size
+    assert_same waiter.value, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_empty cache_flights
+  ensure
+    stuck&.kill&.join
+    cache.send(:alias_method, :wait_limit, :original_wait_limit)
+    cache.send(:remove_method, :original_wait_limit)
   end
 
   def test_issuer_can_be_overridden
