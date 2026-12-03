@@ -29,6 +29,22 @@ module Rakomi
   # right types and publish only https URLs, or discovery stops with Rakomi::DiscoveryError without trying the
   # next URL. `timeout` (seconds, default 10) bounds the whole call, every request included.
   #
+  # `http` replaces the built-in transport (Rakomi::HTTPClient). It must respond to `get(uri)` with a URI and
+  # return `[status, body]`, an Integer HTTP status and a String body, and it must:
+  # - not follow redirects: a 3xx is returned as it is (discovery treats any status other than 200 as a failure);
+  # - verify TLS certificates;
+  # - raise Rakomi::DiscoveryError when the request fails, so discovery can try the next URL;
+  # - stop reading a body larger than 1 MiB (discovery refuses such a body anyway, but only after it is read).
+  # Each `get` runs in its own thread under the deadline of the call: when the time is up, discovery kills that
+  # thread and raises Rakomi::DiscoveryError, so `get` must hold nothing a killed thread would leave behind.
+  #
+  # @param issuer [String] the issuer of the environment whose tokens you accept
+  # @param timeout [Numeric] seconds the whole call may take
+  # @param http [#get, nil] a transport with the contract above; nil for the built-in one
+  # @return [Rakomi::Discovery]
+  # @raise [Rakomi::ConfigurationError] a missing or invalid issuer or timeout, before any request
+  # @raise [Rakomi::DiscoveryError] discovery failed or ran out of time
+  #
   #   discovery = Rakomi.discover(ENV.fetch("RAKOMI_ISSUER")) # e.g. "https://api.rakomi.com/t/tn_..."
   #   discovery.jwks_uri # => the issuer's own key set
   #   discovery.keys     # => [{ "kty" => "RSA", "kid" => "...", ... }]

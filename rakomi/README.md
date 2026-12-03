@@ -61,6 +61,15 @@ It raises `Rakomi::DiscoveryError` when:
 
 Both errors are subclasses of `Rakomi::Error`.
 
+### Your own transport
+
+`Rakomi.discover(issuer, http: transport)` replaces the built-in `net/http` transport. `transport.get(uri)` gets a
+`URI` and returns `[status, body]`, an `Integer` status and a `String` body. It must not follow redirects
+(return the 3xx as it is), must verify TLS certificates, must raise `Rakomi::DiscoveryError` when the request
+fails, and should stop reading a body larger than 1 MiB; discovery refuses a larger body anyway. Every `get`
+runs in its own thread under the deadline of the call: when the time is up, discovery kills that thread and
+raises `Rakomi::DiscoveryError`.
+
 TLS certificates are verified. This gem does not verify tokens; for signing users in to a Rack or Rails
 app, see [`omniauth-rakomi`](../omniauth-rakomi/).
 

@@ -428,11 +428,52 @@ class DiscoverTest < Minitest::Test
   def test_running_out_of_time_stops_discovery
     fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
     def fake.get(uri)
+      answer = super
       sleep 0.05
-      super
+      answer
     end
     assert_refused(/timed out/) { Rakomi.discover(ISSUER, timeout: 0.02, http: fake) }
     assert_equal [AS_URL], fake.requested
+  end
+
+  # The caller's own transport gets the same deadline as the built-in one: a hanging get is abandoned.
+  def test_a_callers_transport_is_bound_by_the_deadline
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
+    def fake.get(uri)
+      super
+      sleep 5
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_refused(/timed out after 0.2 s/) { Rakomi.discover(ISSUER, timeout: 0.2, http: fake) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 1.0
+    assert_equal [AS_URL], fake.requested
+  end
+
+  def test_a_body_over_1_mib_from_a_callers_transport_is_refused
+    big = JSON.generate(configuration("padding" => "x" * Rakomi::HTTPClient::MAX_BODY_BYTES))
+    fake = FakeHTTP.new(AS_URL => [200, big], CONFIG_URL => [200, big])
+    assert_refused(/openid-configuration at .* exceeds 1048576 bytes/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_a_body_over_1_mib_moves_on_to_the_next_url
+    big = JSON.generate(as_metadata("padding" => "é" * (Rakomi::HTTPClient::MAX_BODY_BYTES / 2)))
+    fake = FakeHTTP.new(AS_URL => [200, big], CONFIG_URL => [200, JSON.generate(configuration)],
+                        JWKS_URL => [200, JSON.generate(jwks)])
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+  end
+
+  def test_a_jwks_over_1_mib_is_refused
+    keys = { "keys" => [jwks["keys"].first.merge("n" => "A" * Rakomi::HTTPClient::MAX_BODY_BYTES)] }
+    assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
+  end
+
+  def test_a_transport_answer_of_the_wrong_shape_is_refused
+    [[200, nil], ["200", "{}"], nil].each do |answer|
+      fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => answer)
+      assert_refused(/the transport did not return \[Integer, String\]/) { Rakomi.discover(ISSUER, http: fake) }
+    end
   end
 
   def test_refuses_a_non_positive_timeout_before_any_request
