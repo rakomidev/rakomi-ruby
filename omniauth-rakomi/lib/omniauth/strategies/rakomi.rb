@@ -42,9 +42,10 @@ module OmniAuth
     # and the keys on every request. A failed discovery is not kept. At most MAX_ENTRIES issuers are kept; the
     # oldest goes first. Requests that miss the cache for the same issuer at the same time share one discovery:
     # the first runs it, the others wait for its result or its error. An interrupt of the discovering thread
-    # (Thread#kill, Thread#raise, Timeout, Rack::Timeout) reaches it only inside Rakomi.discover, so the shared
-    # discovery always ends and wakes the others; a request waits for it at most WAIT_LIMIT seconds and then
-    # discovers in its place.
+    # (Thread#kill, Thread#raise, Timeout, Rack::Timeout) is deferred while the flight is registered and while it
+    # lands, so the shared discovery ends and wakes the others; Rakomi.discover itself runs with the caller's own
+    # interrupt handling (a deferral the caller set with Thread.handle_interrupt holds there too). A request waits
+    # for another one's discovery at most WAIT_LIMIT seconds and then discovers in its place.
     module DiscoveryCache
       TTL = 300
       MAX_ENTRIES = 32
@@ -66,21 +67,25 @@ module OmniAuth
         # run once for all requests that ask at the same time.
         def fetch(issuer)
           loop do
-            # From registering a flight to landing it, interrupts wait; lead lets them in only around discover.
-            flight = Thread.handle_interrupt(Object => :never) do
-              joined, leader = @mutex.synchronize do
-                discovery, expires_at = @entries[issuer]
-                return discovery if discovery && expires_at > now
+            led = nil
+            begin
+              # Registering a flight is not interrupted half-way; an interrupt that waited comes in at the end of
+              # the block, when `led` is set, so the ensure below lands the flight.
+              flight = Thread.handle_interrupt(Object => :never) do
+                @mutex.synchronize do
+                  discovery, expires_at = @entries[issuer]
+                  return discovery if discovery && expires_at > now
 
-                if (running = @flights[issuer])
-                  [running, false]
-                else
-                  [@flights[issuer] = Flight.new(false), true]
+                  @flights[issuer] || (led = @flights[issuer] = Flight.new(false))
                 end
               end
-              return lead(issuer, joined) if leader
-
-              joined
+              # Rakomi.discover runs with the caller's own interrupt handling (an outer Thread.handle_interrupt
+              # deferral included), never one set here.
+              return lead(issuer, led) if led
+            ensure
+              # An interrupt arriving before this block starts can still skip the landing; the flight is then
+              # given up by the requests waiting for it after WAIT_LIMIT, as one that never lands.
+              Thread.handle_interrupt(Object => :never) { land(issuer, led) } if led
             end
             discovery = wait_for(issuer, flight)
             return discovery if discovery
@@ -99,15 +104,12 @@ module OmniAuth
 
         private
 
-        # Runs the discovery of a flight. Called with interrupts deferred: they are let in only while
-        # Rakomi.discover runs, so the flight always lands.
+        # Runs the discovery of a flight; #fetch lands it however this ends.
         def lead(issuer, flight)
-          Thread.handle_interrupt(Object => :immediate) { flight.discovery = ::Rakomi.discover(issuer) }
+          flight.discovery = ::Rakomi.discover(issuer)
         rescue ::Rakomi::Error => e
           flight.error = e
           raise
-        ensure
-          land(issuer, flight)
         end
 
         # Keeps the flight's discovery, if any, ends the flight and wakes the requests waiting for it. A flight
