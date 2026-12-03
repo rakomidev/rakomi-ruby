@@ -491,6 +491,29 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  LOOPBACK_LOOKALIKES = %w[127.0.0.1.evil.com 127.0.0.1.evil.com:3001 localhost.evil.com [::ffff:127.0.0.1]
+                           [::ffff:127.0.0.1]:3001 [::FFFF:7f00:1]].freeze
+
+  def test_refuses_http_issuer_on_a_loopback_lookalike
+    LOOPBACK_LOOKALIKES.each do |host|
+      issuer = "http://#{host}/t/tn_x"
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, issuer) { Rakomi.discover(issuer, http: fake) }
+      assert_match(/issuer must be an https URL/, error.message, issuer)
+      assert_empty fake.requested, issuer
+    end
+  end
+
+  def test_a_loopback_issuer_refuses_http_on_a_loopback_lookalike
+    issuer = "http://127.0.0.1:3001/t/tn_x"
+    LOOPBACK_LOOKALIKES.each do |host|
+      config = configuration("issuer" => issuer, "jwks_uri" => "http://127.0.0.1:3001/jwks.json",
+                             "token_endpoint" => "http://#{host}/oauth/token")
+      fake = FakeHTTP.new("#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(config)])
+      assert_refused(/token_endpoint must be an https URL/) { Rakomi.discover(issuer, http: fake) }
+    end
+  end
+
   def test_a_loopback_issuer_accepts_http_only_on_a_loopback_host
     base = "http://[::1]:3001"
     issuer = "#{base}/t/tn_x"
@@ -540,7 +563,7 @@ class HTTPClientTest < Minitest::Test
       assert Rakomi::HTTPClient.permitted?(URI(url)), url
     end
     %w[http://api.rakomi.com/x http://localhost.example.com/x http://127.0.0.2/x http://[::2]/x ftp://localhost/x
-       https:/x].each do |url|
+       https:/x http://127.0.0.1.evil.com/x http://[::ffff:127.0.0.1]/x http://[::ffff:127.0.0.1]:3001/x].each do |url|
       refute Rakomi::HTTPClient.permitted?(URI(url)), url
     end
   end

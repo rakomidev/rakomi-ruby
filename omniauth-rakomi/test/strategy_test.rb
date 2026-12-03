@@ -128,6 +128,13 @@ class StrategyTest < Minitest::Test
     assert_issuer_refused({ issuer: "api.rakomi.com/t/tn_x" }, /issuer must be an https URL/)
   end
 
+  def test_refuses_an_http_issuer_on_a_loopback_lookalike
+    %w[http://127.0.0.1.evil.com http://127.0.0.1.evil.com:3001/t/tn_x http://[::ffff:127.0.0.1]
+       http://[::ffff:127.0.0.1]:3001/t/tn_x].each do |issuer|
+      assert_issuer_refused({ issuer: issuer }, /issuer must be an https URL/)
+    end
+  end
+
   def test_refuses_an_issuer_with_query_fragment_or_userinfo
     assert_issuer_refused({ issuer: "#{ISSUER}?x=1" }, /query or fragment/)
     assert_issuer_refused({ issuer: "#{ISSUER}#x" }, /query or fragment/)
