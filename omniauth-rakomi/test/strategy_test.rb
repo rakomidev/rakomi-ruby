@@ -479,6 +479,82 @@ class StrategyTest < Minitest::Test
     end
   end
 
+  def with_slow_discover(&outcome)
+    calls = Queue.new
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      calls << issuer
+      sleep 0.2
+      outcome.call(issuer)
+    end
+    calls
+  end
+
+  def fetch_at_once(issuers)
+    threads = issuers.map do |issuer|
+      Thread.new do
+        Thread.current.report_on_exception = false
+        OmniAuth::Rakomi::DiscoveryCache.fetch(issuer)
+      end
+    end
+    threads.map do |thread|
+      thread.value
+    rescue StandardError => e
+      e
+    end
+  end
+
+  # Requests that miss the cache for one issuer at the same time run one discovery, not one each.
+  def test_concurrent_misses_for_one_issuer_share_one_discovery
+    other = "https://id.example.com"
+    calls = with_slow_discover { |issuer| discovery_for(issuer) }
+    results = fetch_at_once([ISSUER] * 8 + [other] * 3)
+    assert_equal [ISSUER, other].sort, Array.new(calls.size) { calls.pop }.sort
+    assert_equal 1, results.first(8).uniq(&:object_id).size
+    assert_equal ISSUER, results.first.issuer
+    assert_equal 1, results.last(3).uniq(&:object_id).size
+    assert_equal other, results.last.issuer
+    assert_same results.first, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_equal 0, calls.size
+  end
+
+  def test_concurrent_misses_share_one_failed_discovery_and_do_not_keep_it
+    calls = with_slow_discover { raise Rakomi::DiscoveryError, "down" }
+    results = fetch_at_once([ISSUER] * 8)
+    assert_equal 1, calls.size
+    results.each do |result|
+      assert_kind_of Rakomi::DiscoveryError, result
+      assert_equal "down", result.message
+    end
+    assert_raises(Rakomi::DiscoveryError) { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    assert_equal 2, calls.size
+  end
+
+  # A discovering thread killed half-way leaves no result; the requests that waited for it discover again.
+  def test_a_killed_discovery_lets_the_waiting_requests_discover_again
+    started = Queue.new
+    calls = Queue.new
+    first = true
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      calls << issuer
+      if first
+        first = false
+        started << issuer
+        sleep 5
+      end
+      test.discovery_for(issuer)
+    end
+    leader = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    started.pop
+    waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    sleep 0.01 until waiter.stop?
+    leader.kill.join
+    assert_equal ISSUER, waiter.value.issuer
+    assert_equal 2, calls.size
+  end
+
   def test_issuer_can_be_overridden
     @strategy_options = { issuer: "https://id.example.com" }
     authorize_redirect
