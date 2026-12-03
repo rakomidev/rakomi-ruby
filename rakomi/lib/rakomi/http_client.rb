@@ -3,6 +3,7 @@
 require "net/http"
 require "openssl"
 require "uri"
+require "zlib"
 
 module Rakomi
   # The time left for one discovery call. Every request runs under #run, which bounds the whole request (name
@@ -89,7 +90,11 @@ module Rakomi
       Net::HTTP.start(uri.hostname, uri.port, **connection_options(uri)) do |http|
         request = Net::HTTP::Get.new(uri)
         request["Accept"] = "application/json"
+        # No compressed body: the 1 MiB cap counts the bytes on the wire, and nothing is inflated.
+        request["Accept-Encoding"] = "identity"
         http.read_timeout = @deadline.left
+        # A body shorter than its Content-Length is a failed request, not a short document.
+        http.ignore_eof = false
         http.request(request) do |response|
           return [response.code.to_i, read_body(http, response)]
         end
@@ -97,7 +102,8 @@ module Rakomi
     rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
       @deadline.check!
       raise DiscoveryError, "request timed out"
-    rescue OpenSSL::SSL::SSLError, SystemCallError, SocketError, IOError, EOFError => e
+    rescue OpenSSL::OpenSSLError, SystemCallError, SocketError, IOError, Net::ProtocolError, Net::HTTPBadResponse,
+           Net::HTTPHeaderSyntaxError, Zlib::Error => e
       raise DiscoveryError, "request failed: #{e.class}"
     end
 

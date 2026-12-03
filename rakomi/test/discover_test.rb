@@ -696,6 +696,53 @@ class HTTPClientTest < Minitest::Test
     assert_equal "boom", error.message
   end
 
+  def test_asks_for_an_uncompressed_json_body
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    end
+    assert_equal [200, "{}"], Rakomi::HTTPClient.new.get(URI(server.url("/x")))
+    head = server.requests.pop
+    assert_match(/^Accept-Encoding: identity\r$/i, head)
+    assert_match(%r{^Accept: application/json\r$}i, head)
+  ensure
+    server&.close
+  end
+
+  def test_a_compressed_body_is_not_inflated
+    gzipped = Zlib.gzip("{}")
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: #{gzipped.bytesize}\r\n" \
+                   "Connection: close\r\n\r\n#{gzipped}")
+    end
+    assert_equal [200, gzipped.b], Rakomi::HTTPClient.new.get(URI(server.url("/x"))).then { |s, b| [s, b.b] }
+  ensure
+    server&.close
+  end
+
+  def test_wraps_protocol_failures
+    {
+      "garbage\r\n\r\n" => /request failed: Net::HTTPBadResponse/,
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" => /request failed: Net::HTTPBadResponse/,
+      "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc" => /request failed: EOFError/
+    }.each do |answer, pattern|
+      server = LocalServer.new { |socket, _head| socket.write(answer) }
+      error = assert_raises(Rakomi::DiscoveryError, answer) { Rakomi::HTTPClient.new.get(URI(server.url("/x"))) }
+      assert_match pattern, error.message
+    ensure
+      server&.close
+    end
+  end
+
+  def test_wraps_zlib_and_protocol_errors_raised_by_net_http
+    [Zlib::DataError.new("x"), Net::ProtocolError.new("x"), Net::HTTPBadResponse.new("x"),
+     Net::HTTPHeaderSyntaxError.new("x"), OpenSSL::SSL::SSLError.new("x")].each do |raised|
+      with_net_http_start(->(*_args, **_kwargs) { raise raised }) do
+        error = assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI("https://api.rakomi.com/x")) }
+        assert_equal "request failed: #{raised.class}", error.message
+      end
+    end
+  end
+
   # One deadline for the whole Rakomi.discover call: the slow first document uses it up, the second discovery
   # URL is never tried.
   def test_the_whole_discover_call_takes_at_most_the_timeout
