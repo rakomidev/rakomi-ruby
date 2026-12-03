@@ -22,6 +22,8 @@ thread outlives the time limit of `Rakomi.discover`.
   tested).
 - The `Rakomi::Discovery` returned is frozen through and through: the struct, its configuration and JWKS, and
   every array, hash and string in them.
+- The UTF-8 check runs before the scan, as in every Rakomi SDK: a body that is not valid UTF-8 moves on to the
+  next URL even when it also nests too deep or holds an unpaired surrogate escape (now tested).
 
 ## 0.3.1
 

@@ -377,6 +377,17 @@ class DiscoverTest < Minitest::Test
     assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
   end
 
+  # The UTF-8 check runs before the scan: a body that is not valid UTF-8 moves on even when the scan alone would
+  # stop discovery (too deep, unpaired surrogate escape), whichever comes first in the body.
+  def test_the_utf8_check_runs_before_the_scan
+    [+"{\"a\":\"\\ud800\",\"x\":\"\xFF\"}", +"{\"x\":\"\xFF\",\"a\":\"\\udc00\"}",
+     +"{\"a\":#{"[" * 200}\"\xC3\"", +"\xFF{\"a\":#{"[" * 200}"].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body.inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body.inspect
+    end
+  end
+  
   def test_an_object_with_an_unpaired_surrogate_escape_stops_discovery
     [%({"a":"\\ud800"}), %({"a":"\\uDBFF"}), %({"a":"\\udc00"}), %({"\\ud800":1}), %({"a":"x\\ud800y"}),
      %({"a":"\\ud800\\u0041"}), %({"a":"\\udc00\\ud800"}), %({"a":"\\ud800\\ud800"}), %({"a":"\\ud800),
