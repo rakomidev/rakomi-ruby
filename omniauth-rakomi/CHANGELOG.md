@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+Security: the strategy discovers the issuer with the `rakomi` gem instead of `omniauth_openid_connect`.
+
+- Breaking: discovery goes through `Rakomi.discover` of the `rakomi` gem (now a dependency, same version). It
+  reads RFC 8414 metadata first and the OpenID Connect discovery document second, follows no redirects, reads at
+  most 1 MiB per document, gives the whole discovery 10 seconds, and accepts only `https` endpoints (`http` only
+  when the issuer and the endpoint are both on `localhost`, `127.0.0.1` or `[::1]`). `omniauth_openid_connect`'s
+  own discovery followed redirects, had no size limit and accepted `http` endpoints.
+- Breaking: a discovery failure ends the sign-in, callback or logout request with the OmniAuth failure message
+  `discovery_failed` instead of raising.
+- The issuer option is checked with the rules of `Rakomi.discover`.
+- The token request sends the client credentials with HTTP Basic authentication, each of them form-encoded
+  first (RFC 6749, section 2.3.1); a test now covers it.
+
 ## 0.2.0
 
 Security: the `:rakomi` strategy no longer has a default issuer.

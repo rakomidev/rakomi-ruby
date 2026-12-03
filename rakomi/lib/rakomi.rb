@@ -9,28 +9,34 @@ module Rakomi
   # The issuer passed in is missing or is not a valid issuer identifier. Raised before any network call.
   class ConfigurationError < Error; end
 
-  # The discovery document or the JWKS the issuer serves failed a check, or could not be fetched.
+  # The discovery document or the JWKS the issuer serves failed a check, could not be fetched, or discovery ran
+  # out of time.
   class DiscoveryError < Error; end
 
-  # Fetches the issuer's RFC 8414 metadata (or, when that cannot be fetched or read, its OpenID Connect discovery
-  # document) and the JWKS at its jwks_uri.
+  # Discovery used up its time. Raised as Rakomi::DiscoveryError; never moves on to the next discovery URL.
+  class DeadlineExceeded < DiscoveryError; end
+  private_constant :DeadlineExceeded
+
+  # Fetches the issuer's RFC 8414 metadata (or, when that cannot be fetched or is not a JSON object, its OpenID
+  # Connect discovery document) and the JWKS at its jwks_uri.
   #
   # The issuer is required and has no default: it is the issuer of the environment whose tokens you
   # accept, the exact `iss` value they carry. It must be an https URL (plain http only for localhost, 127.0.0.1
   # or [::1]) without user information, query or fragment, or Rakomi::ConfigurationError is raised before any
   # request is made.
   #
-  # The document must name exactly the issuer given here and carry the fields OpenID Connect Discovery 1.0
-  # requires. Raises Rakomi::DiscoveryError otherwise.
+  # A document that is a JSON object must name exactly the issuer given here, carry the required fields with the
+  # right types and publish only https URLs, or discovery stops with Rakomi::DiscoveryError without trying the
+  # next URL. `timeout` (seconds, default 10) bounds the whole call, every request included.
   #
   #   discovery = Rakomi.discover(ENV.fetch("RAKOMI_ISSUER")) # e.g. "https://api.rakomi.com/t/tn_..."
   #   discovery.jwks_uri # => the issuer's own key set
   #   discovery.keys     # => [{ "kty" => "RSA", "kid" => "...", ... }]
-  def self.discover(issuer, open_timeout: HTTPClient::DEFAULT_TIMEOUT, read_timeout: HTTPClient::DEFAULT_TIMEOUT,
-                    http: nil)
+  def self.discover(issuer, timeout: HTTPClient::DEFAULT_TIMEOUT, http: nil)
     issuer_uri = Discoverer.issuer_uri(issuer)
-    http ||= HTTPClient.new(open_timeout: open_timeout, read_timeout: read_timeout)
-    Discoverer.call(issuer, issuer_uri, http: http)
+    deadline = Deadline.new(timeout)
+    http ||= HTTPClient.new(deadline: deadline)
+    Discoverer.call(issuer, issuer_uri, http: http, deadline: deadline)
   end
 end
 

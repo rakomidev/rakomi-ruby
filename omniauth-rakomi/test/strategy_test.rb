@@ -12,32 +12,42 @@ class StrategyTest < Minitest::Test
 
   ISSUER = "https://api.rakomi.com/t/tn_0123456789abcdef0123456789abcdef"
 
-  DiscoveredConfig = Struct.new(:issuer, :authorization_endpoint, :token_endpoint, :userinfo_endpoint, :jwks_uri,
-                                :end_session_endpoint, keyword_init: true)
+  def discovery_for(issuer)
+    Rakomi::Discovery.new(
+      configuration: {
+        "issuer" => issuer,
+        "authorization_endpoint" => "https://accounts.rakomi.com/authorize",
+        "token_endpoint" => "#{ISSUER}/oauth/token",
+        "userinfo_endpoint" => "#{ISSUER}/oauth/userinfo",
+        "jwks_uri" => "#{ISSUER}/.well-known/jwks.json"
+      },
+      jwks: { "keys" => [{ "kty" => "RSA", "kid" => "k1", "n" => "AQAB", "e" => "AQAB" }] }
+    )
+  end
 
   def setup
     @discovered_issuers = []
     discovered = @discovered_issuers
-    config = DiscoveredConfig.new(
-      issuer: ISSUER,
-      authorization_endpoint: "https://accounts.rakomi.com/authorize",
-      token_endpoint: "#{ISSUER}/oauth/token",
-      userinfo_endpoint: "#{ISSUER}/oauth/userinfo",
-      jwks_uri: "#{ISSUER}/.well-known/jwks.json"
-    )
-    @config_class = ::OpenIDConnect::Discovery::Provider::Config
-    @original_discover = @config_class.method(:discover!)
-    @config_class.singleton_class.send(:remove_method, :discover!)
-    @config_class.define_singleton_method(:discover!) do |issuer, *|
+    test = self
+    @original_discover = Rakomi.method(:discover)
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
       discovered << issuer
-      config
+      test.discovery_for(issuer)
     end
+    # The strategy must never use omniauth_openid_connect's own discovery.
+    @config_class = ::OpenIDConnect::Discovery::Provider::Config
+    @original_config_discover = @config_class.method(:discover!)
+    @config_class.singleton_class.send(:remove_method, :discover!)
+    @config_class.define_singleton_method(:discover!) { |*| raise "omniauth_openid_connect discovery was used" }
     @strategy_options = { issuer: ISSUER }
   end
 
   def teardown
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover, @original_discover)
     @config_class.singleton_class.send(:remove_method, :discover!)
-    @config_class.define_singleton_method(:discover!, @original_discover)
+    @config_class.define_singleton_method(:discover!, @original_config_discover)
   end
 
   CLIENT_OPTIONS = { identifier: "client-123", redirect_uri: "https://app.example.com/auth/rakomi/callback" }.freeze
@@ -182,6 +192,62 @@ class StrategyTest < Minitest::Test
     refute_empty query["code_challenge"].to_s
     refute_empty query["state"].to_s
     refute_empty query["nonce"].to_s
+  end
+
+  def test_a_document_failing_the_checks_fails_the_sign_in
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover, @original_discover)
+    http = Object.new
+    def http.get(uri)
+      as_url = "https://api.rakomi.com/.well-known/oauth-authorization-server/t/tn_0123456789abcdef0123456789abcdef"
+      return [404, ""] unless uri.to_s == as_url
+
+      [200, JSON.generate("issuer" => StrategyTest::ISSUER,
+                          "authorization_endpoint" => "https://accounts.rakomi.com/authorize",
+                          "token_endpoint" => "http://api.rakomi.com/oauth/token",
+                          "jwks_uri" => "https://api.rakomi.com/jwks.json", "response_types_supported" => ["code"])]
+    end
+    Rakomi::HTTPClient.singleton_class.send(:alias_method, :original_new, :new)
+    Rakomi::HTTPClient.define_singleton_method(:new) { |**| http }
+    post "/auth/rakomi", {}, "rack.session" => {}
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal "/auth/failure", location.path
+    assert_equal "discovery_failed", URI.decode_www_form(location.query).to_h["message"]
+    assert_match(/token_endpoint must be an https URL/, last_request.env["omniauth.error"].message)
+  ensure
+    Rakomi::HTTPClient.singleton_class.send(:alias_method, :new, :original_new)
+    Rakomi::HTTPClient.singleton_class.send(:remove_method, :original_new)
+  end
+
+  def test_the_token_request_form_encodes_the_client_credentials
+    seen = []
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("#{ISSUER}/oauth/token") do |env|
+        seen << env.request_headers["Authorization"]
+        [400, { "Content-Type" => "application/json" }, '{"error":"invalid_grant"}']
+      end
+    end
+    original_client = Rack::OAuth2.method(:http_client)
+    Rack::OAuth2.singleton_class.send(:remove_method, :http_client)
+    Rack::OAuth2.define_singleton_method(:http_client) do |*|
+      Faraday.new do |faraday|
+        faraday.request :url_encoded
+        faraday.response :json
+        faraday.adapter :test, stubs
+      end
+    end
+    @strategy_options = { issuer: ISSUER, client_options: CLIENT_OPTIONS.merge(identifier: "client:1 é",
+                                                                               secret: "s3cr%t/+&=") }
+    get "/auth/rakomi/callback", { "code" => "c", "state" => "s" },
+        "rack.session" => { "omniauth.state" => "s", "omniauth.pkce.verifier" => "v" }
+    expected = Base64.strict_encode64("#{URI.encode_www_form_component("client:1 é")}:" \
+                                      "#{URI.encode_www_form_component("s3cr%t/+&=")}")
+    assert_equal ["Basic #{expected}"], seen
+    assert_equal "client%3A1+%C3%A9:s3cr%25t%2F%2B%26%3D", Base64.strict_decode64(expected)
+  ensure
+    Rack::OAuth2.singleton_class.send(:remove_method, :http_client)
+    Rack::OAuth2.define_singleton_method(:http_client, original_client)
   end
 
   def test_issuer_can_be_overridden
