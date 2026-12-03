@@ -226,13 +226,26 @@ module Rakomi
         check_configuration(configuration, issuer, required, what, loopback_issuer)
         break
       end
+      # Once the time is up, a failed last request is not reported: the time running out is (as before every URL).
+      deadline.check!
       raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
-      deadline.check!
-      jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
-      check_jwks(jwks)
+      jwks = fetch_jwks(http, deadline, configuration["jwks_uri"])
 
       Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks)).freeze
+    end
+
+    # Fetches and checks the JWKS. A JWKS failure stops discovery; once the time is up, the failure is not
+    # reported: the time running out is.
+    def fetch_jwks(http, deadline, jwks_uri)
+      jwks = fetch_json(http, deadline, URI.parse(jwks_uri), "jwks")
+      check_jwks(jwks)
+      jwks
+    rescue DeadlineExceeded
+      raise
+    rescue DiscoveryError
+      deadline.check!
+      raise
     end
 
     # Freezes a parsed JSON value and everything in it, so that a Discovery shared between threads (a cache of
@@ -323,9 +336,10 @@ module Rakomi
       raise DiscoveryError, "#{what}: request failed: #{error_class_name(e)}", cause: nil
     end
 
-    # The name of an error's class, escaped like any other text (an anonymous class has no name).
+    # The name of an error's class, cut to 80 characters and escaped like any other text (an anonymous class has
+    # no name; a caller's class may name itself anything).
     def error_class_name(error)
-      URLCheck.escape(error.class.name || "an error of an anonymous class")
+      URLCheck.shorten(error.class.name || "an error of an anonymous class")
     end
 
     # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a

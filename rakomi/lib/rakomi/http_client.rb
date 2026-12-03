@@ -29,7 +29,7 @@ module Rakomi
     end
 
     def check!
-      raise DeadlineExceeded, message unless left.positive?
+      raise timeout_error, cause: nil unless left.positive?
     end
 
     # The name of the worker threads of #run.
@@ -54,14 +54,15 @@ module Rakomi
           Thread.handle_interrupt(Object => :immediate) do
             return worker.value if worker.join(left)
           end
-          raise DeadlineExceeded, message
+          raise timeout_error, cause: nil
         ensure
           worker.kill if worker.alive?
         end
       end
     end
 
-    # The error #run raises once the time is up.
+    # The error #run raises once the time is up. Whoever raises it passes `cause: nil`: it keeps no other error
+    # (a Net::OpenTimeout names host:port) as its cause.
     def timeout_error
       DeadlineExceeded.new(message)
     end
@@ -123,12 +124,13 @@ module Rakomi
           return [response.code.to_i, read_body(http, response)]
         end
       end
+    # No wrapped error is kept as the cause: its text may name the host and port.
     rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
       @deadline.check!
-      raise DiscoveryError, "request timed out"
+      raise DiscoveryError, "request timed out", cause: nil
     rescue OpenSSL::OpenSSLError, SystemCallError, SocketError, IOError, Net::ProtocolError, Net::HTTPBadResponse,
            Net::HTTPHeaderSyntaxError, Zlib::Error => e
-      raise DiscoveryError, "request failed: #{e.class}"
+      raise DiscoveryError, "request failed: #{e.class}", cause: nil
     end
 
     def connection_options(uri)
