@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "strscan"
 require "uri"
 
 module Rakomi
@@ -148,13 +149,22 @@ module Rakomi
     class NotFound < DiscoveryError; end
     private_constant :NotFound
 
-    # A JSON object was received but cannot be read (nested too deep for the parser): like a document that fails
-    # a check, it stops discovery.
+    # A JSON object was received but cannot be read (nested too deep, or a string with an unpaired surrogate
+    # escape): like a document that fails a check, it stops discovery.
     class Unreadable < DiscoveryError; end
     private_constant :Unreadable
 
     # JSON whitespace (RFC 8259, section 2) before the first value.
     OBJECT_START = /\A[ \t\n\r]*\{/
+
+    # The deepest nesting of arrays and objects a document may have: the default max_nesting of Ruby's JSON
+    # parser, which is also passed to it explicitly.
+    MAX_DEPTH = 100
+
+    # Inside a string: a \u escape of a high surrogate followed by one of a low surrogate (a pair), or of any
+    # surrogate (unpaired when the pair did not match first).
+    SURROGATE_PAIR = /\\u[dD][89abAB]\h\h\\u[dD][c-fC-F]\h\h/
+    SURROGATE = /\\u[dD][89a-fA-F]\h\h/
 
     MISSING_ISSUER = "issuer is required and has no default: pass the issuer of the environment whose tokens " \
                      "you accept, the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_...)"
@@ -240,9 +250,10 @@ module Rakomi
     end
 
     # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document. A body that
-    # is not valid UTF-8 or not valid JSON is a DiscoveryError (the next URL is tried); a JSON object the parser
-    # refuses for its nesting depth is Unreadable (discovery stops). An object with any member name, "\u0000"
-    # included, is read like any other.
+    # is not valid UTF-8, not valid JSON or not a JSON object is a DiscoveryError (the next URL is tried). A body
+    # that starts as an object ("{" after whitespace) and, scanned before it is parsed (valid JSON or not), nests
+    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). An object with
+    # any member name, "\u0000" included, is read like any other.
     def fetch_json(http, deadline, uri, what)
       status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
@@ -254,12 +265,15 @@ module Rakomi
       text = body.dup.force_encoding(Encoding::UTF_8)
       raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
 
-      document = begin
-        JSON.parse(text)
-      rescue JSON::NestingError
-        raise Unreadable, "#{what} is nested too deep" if text.match?(OBJECT_START)
+      if text.match?(OBJECT_START)
+        case prescan(text)
+        when :too_deep then raise Unreadable, "#{what} is nested too deep"
+        when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
+        end
+      end
 
-        raise DiscoveryError, "#{what} is not valid JSON"
+      document = begin
+        JSON.parse(text, max_nesting: MAX_DEPTH)
       rescue JSON::ParserError, EncodingError
         raise DiscoveryError, "#{what} is not valid JSON"
       end
@@ -283,6 +297,41 @@ module Rakomi
       raise
     rescue DiscoveryError => e
       raise DiscoveryError, "#{what}: #{e.message}"
+    end
+
+    # Scans a body before it is parsed: :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
+    # counted outside strings), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
+    # of a pair, otherwise nil. The rest of the body need not be valid JSON.
+    def prescan(text)
+      scanner = StringScanner.new(text)
+      depth = 0
+      until scanner.eos?
+        next if scanner.skip(/[^"\[\]{}]+/)
+
+        case scanner.getch
+        when "{", "["
+          depth += 1
+          return :too_deep if depth > MAX_DEPTH
+        when "}", "]"
+          depth -= 1
+        else
+          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner)
+        end
+      end
+      nil
+    end
+
+    # Reads one string up to its closing quote (or the end of the body).
+    def unpaired_surrogate_in_string?(scanner)
+      until scanner.eos?
+        scanner.skip(/[^"\\]+/)
+        break if scanner.skip(/"/)
+        next if scanner.skip(SURROGATE_PAIR)
+        return true if scanner.check(SURROGATE)
+
+        scanner.skip(/\\.?/m)
+      end
+      false
     end
 
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the

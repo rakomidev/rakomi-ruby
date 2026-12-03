@@ -358,6 +358,66 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  # The depth limit is 100 (JSON's max_nesting): the object itself and 99 arrays in it are read, one more stops.
+  # Brackets inside strings do not count, and the scan runs before parsing, so a malformed rest still stops.
+  def test_the_depth_limit_is_100_counted_outside_strings
+    at_limit = JSON.generate(as_metadata).sub(/\}\z/) { %(,"a":#{"[" * 99}#{"]" * 99},"s":"#{"[{" * 300}"}) }
+    fake = as_fake(at_limit)
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+
+    assert_stops_at_authorization_server(at_limit.sub('"a":[', '"a":[['), /nested too deep/)
+    assert_stops_at_authorization_server(%({"a":#{"{\"b\":" * 100}), /nested too deep/)
+  end
+
+  def test_a_deep_object_that_is_not_valid_utf8_moves_on
+    body = +"{\"x\":\"\xFF\",\"a\":#{"[" * 200}"
+    fake = as_fake(body)
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+  end
+
+  def test_an_object_with_an_unpaired_surrogate_escape_stops_discovery
+    [%({"a":"\\ud800"}), %({"a":"\\uDBFF"}), %({"a":"\\udc00"}), %({"\\ud800":1}), %({"a":"x\\ud800y"}),
+     %({"a":"\\ud800\\u0041"}), %({"a":"\\udc00\\ud800"}), %({"a":"\\ud800\\ud800"}), %({"a":"\\ud800),
+     %( \n{"a":"\\ud800x"), %({"a":"\\\\\\ud800"}), %({"issuer":#{JSON.generate(ISSUER)},"a":["\\ud800"]})].each do |body|
+      assert_stops_at_authorization_server(body, /oauth-authorization-server at .* holds an unpaired surrogate escape/)
+    end
+  end
+
+  def test_paired_surrogates_and_an_escaped_backslash_u_are_read
+    body = JSON.generate(as_metadata).sub(/\}\z/) { %(,"emoji":"\\ud83d\\ude00","\\uDBFF\\uDFFF":1,"text":"\\\\ud800"}) }
+    fake = as_fake(body)
+    discovery = Rakomi.discover(ISSUER, http: fake)
+    assert_equal "\u{1F600}", discovery.configuration["emoji"]
+    assert_equal "\\ud800", discovery.configuration["text"]
+    assert_equal 1, discovery.configuration["\u{10FFFF}"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+  end
+
+  def test_an_array_with_an_unpaired_surrogate_escape_moves_on
+    ['["\\ud800"]', ' [{"a":"\\udc00"}]', '"\\ud800"'].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+  end
+
+  def test_a_jwks_with_an_unpaired_surrogate_escape_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, '{"keys":"\\ud800"}'])
+    assert_refused(/jwks holds an unpaired surrogate escape/) { Rakomi.discover(ISSUER, http: fake) }
+  end
+
+  # A lone surrogate that reaches a message as UTF-8 bytes (it cannot come from a document any more) is escaped
+  # byte by byte.
+  def test_escaping_covers_a_lone_surrogate
+    lone = (+"\xED\xA0\x80").force_encoding(Encoding::UTF_8)
+    refute_predicate lone, :valid_encoding?
+    error = assert_raises(Rakomi::ConfigurationError) { Rakomi.discover("#{ISSUER}#{lone}", http: http) }
+    assert_includes error.message, '\xED\xA0\x80'
+    assert_predicate error.message, :valid_encoding?
+  end
+
   def test_an_openid_configuration_nested_too_deep_stops_discovery
     fake = FakeHTTP.new(CONFIG_URL => [200, nested_object(200)], JWKS_URL => [200, JSON.generate(jwks)])
     assert_refused(/openid-configuration at .* is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }

@@ -44,8 +44,11 @@ It raises `Rakomi::DiscoveryError` when:
 
 - neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB in
   valid UTF-8, or the JWKS response does not;
-- a document whose root is a JSON object is nested too deep for the JSON parser (discovery stops; a document
-  that is not a JSON object moves on to the next URL). A member name `"\u0000"` is read like any other;
+- a document that starts as a JSON object (`{` after any whitespace) nests arrays and objects more than 100
+  deep, or holds in a string a `\u` escape of a surrogate that is not half of a pair (`\ud800` alone); this is
+  checked before parsing, so discovery stops even when the rest is not valid JSON. A document that is not a JSON
+  object (an array, deep or holding such an escape, included) or not valid UTF-8 moves on to the next URL. A member
+  name `"\u0000"` is read like any other;
 - the document names an issuer other than exactly the one passed in (a trailing slash counts); this is
   checked first;
 - the document lacks `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` or

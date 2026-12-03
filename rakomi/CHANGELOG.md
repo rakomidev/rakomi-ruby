@@ -13,9 +13,13 @@ thread outlives the time limit of `Rakomi.discover`.
 - `Rakomi::Deadline#run` kills its worker thread however it ends: the deadline passing, the caller interrupted
   or killed while waiting, or an outer deadline winning. Before, a request run inside another run could leave
   its thread and socket behind. The built-in transport is no longer run under the deadline twice.
-- A document whose root is a JSON object nested too deep for the JSON parser stops discovery, as in the other
-  Rakomi SDKs; before, the next URL was tried. A body that is not valid UTF-8 now moves on to the next URL;
-  before, the parser read such bytes. A member name `"\u0000"` is read like any other (now tested).
+- A document that starts as a JSON object (`{` after any whitespace) and nests arrays and objects more than
+  100 deep, or holds in a string a `\u` escape of an unpaired surrogate (`\ud800` alone, `\udc00` alone),
+  stops discovery, as in the other Rakomi SDKs; the body is scanned before it is parsed, so this holds even
+  when the rest is not valid JSON. Before, the next URL was tried. A document that is not a JSON object (a deep
+  array or an array with such an escape included) still moves on. A body that is not valid UTF-8 now moves on
+  to the next URL; before, the parser read such bytes. A member name `"\u0000"` is read like any other (now
+  tested).
 - The `Rakomi::Discovery` returned is frozen through and through: the struct, its configuration and JWKS, and
   every array, hash and string in them.
 
