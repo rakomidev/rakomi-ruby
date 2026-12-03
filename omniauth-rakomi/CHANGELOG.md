@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.3
+
+- Requires `rakomi` 0.3.3: the text of an error raised by a transport passed to `Rakomi.discover` never
+  reaches an error message.
+- A shared discovery that lands after the requests waiting for it gave it up (after `DiscoveryCache::WAIT_LIMIT`)
+  no longer replaces the newer discovery kept in its place; before, older keys could be served for up to
+  `DiscoveryCache::TTL` (5 minutes).
+- `Rakomi.discover` runs with the interrupt handling of the request that runs it. Before, it ran under
+  `Thread.handle_interrupt(Object => :immediate)`, which overrode a deferral the caller had set with
+  `Thread.handle_interrupt` around the request. Registering and landing the shared discovery stay deferred, so
+  an interrupt still never leaves the other requests waiting.
+- The README said no request waits longer than 15 seconds. A request waits at most `DiscoveryCache::WAIT_LIMIT`
+  (15) seconds for another one's discovery and then runs its own under the 10-second limit of
+  `Rakomi.discover`: up to about 25 seconds in all.
+
 ## 0.3.2
 
 - Requires `rakomi` 0.3.2: escaped error messages, no request thread left after the discovery time limit, a
