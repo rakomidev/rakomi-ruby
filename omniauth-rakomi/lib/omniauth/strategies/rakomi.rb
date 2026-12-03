@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "omniauth_openid_connect"
-require "uri"
+require "rakomi"
 require_relative "../rakomi/version"
 
 module OmniAuth
@@ -19,46 +19,45 @@ module OmniAuth
 
     # Checks the issuer option. There is no default issuer and none is derived from anything else.
     module Issuer
-      LOOPBACK_HOSTS = %w[localhost 127.0.0.1 [::1]].freeze
-
       MISSING = "issuer is required and has no default: pass the issuer of the environment whose users sign " \
                 "in, the exact iss value its tokens carry (e.g. https://api.rakomi.com/t/tn_...)"
 
       module_function
 
-      # Returns the issuer parsed, or raises OmniAuth::Rakomi::ConfigurationError. An https URL with a host and
-      # no user information, query or fragment; http only for localhost.
+      # Returns the issuer parsed, or raises OmniAuth::Rakomi::ConfigurationError. The rules are those of
+      # Rakomi.discover: an https URL with a host and no user information, query or fragment; http only for
+      # localhost, 127.0.0.1 or [::1].
       def check!(issuer)
         if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
           raise ConfigurationError.new(MISSING, :missing_issuer)
         end
-        raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
 
-        uri = parse(issuer)
-        raise ConfigurationError, "issuer must be an https URL: #{issuer.inspect}" unless secure?(uri)
-        raise ConfigurationError, "issuer must not carry user information" if uri.userinfo
-        raise ConfigurationError, "issuer must not carry a query or fragment" if uri.query || uri.fragment
+        ::Rakomi::Discoverer.issuer_uri(issuer)
+      rescue ::Rakomi::ConfigurationError => e
+        raise ConfigurationError, e.message
+      end
+    end
 
-        uri
+    # The endpoints and keys of a Rakomi.discover result, in the shape omniauth_openid_connect reads.
+    class DiscoveredConfig
+      def initialize(discovery)
+        @discovery = discovery
       end
 
-      def parse(issuer)
-        URI.parse(issuer)
-      rescue URI::InvalidURIError
-        raise ConfigurationError, "issuer is not a valid URL: #{issuer.inspect}"
+      %i[issuer authorization_endpoint token_endpoint userinfo_endpoint jwks_uri end_session_endpoint].each do |name|
+        define_method(name) { @discovery.public_send(name) }
       end
 
-      def secure?(uri)
-        return false if uri.host.nil? || uri.host.empty?
-
-        uri.is_a?(URI::HTTPS) || (uri.is_a?(URI::HTTP) && LOOPBACK_HOSTS.include?(uri.host.downcase))
+      def jwks
+        @jwks ||= JSON::JWK::Set.new(@discovery.keys)
       end
     end
   end
 
   module Strategies
-    # Signs users in with a Rakomi issuer: authorization code flow with PKCE, endpoints and keys taken from
-    # the issuer's OpenID Connect discovery document. Every option of omniauth_openid_connect still applies.
+    # Signs users in with a Rakomi issuer: authorization code flow with PKCE, endpoints and keys found by
+    # Rakomi.discover (the rakomi gem), never by omniauth_openid_connect's own discovery. Every other option of
+    # omniauth_openid_connect still applies.
     #
     # The issuer option is required: the issuer of the environment whose users sign in. Without a valid one
     # the strategy raises OmniAuth::Rakomi::ConfigurationError when it is built. When the options come from a
@@ -111,6 +110,14 @@ module OmniAuth
         yield
       rescue OmniAuth::Rakomi::ConfigurationError => e
         fail!(e.reason, e)
+      rescue ::Rakomi::DiscoveryError => e
+        fail!(:discovery_failed, e)
+      end
+
+      # Discovery goes through Rakomi.discover: RFC 8414 metadata, then OpenID Connect discovery, with the
+      # checks of the rakomi gem (exact issuer, https endpoints, no redirects, 1 MiB, one deadline).
+      def config
+        @config ||= OmniAuth::Rakomi::DiscoveredConfig.new(::Rakomi.discover(options.issuer))
       end
 
       # omniauth_openid_connect finds an issuer through WebFinger on client_options.host when none is set.

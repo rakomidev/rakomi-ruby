@@ -2,13 +2,14 @@
 
 [OmniAuth](https://github.com/omniauth/omniauth) strategy for signing users in with
 [Rakomi](https://rakomi.com). It is a thin subclass of
-[`omniauth_openid_connect`](https://github.com/omniauth/omniauth_openid_connect) with Rakomi defaults:
+[`omniauth_openid_connect`](https://github.com/omniauth/omniauth_openid_connect) with Rakomi defaults, and it
+discovers the issuer with [`rakomi`](../rakomi/) instead of `omniauth_openid_connect`'s own discovery:
 
 | Option | Default |
 |---|---|
 | `name` | `rakomi` |
 | `issuer` | none, required (see below) |
-| `discovery` | `true` (endpoints and keys come from the issuer's discovery document) |
+| `discovery` | `true` (endpoints and keys come from `Rakomi.discover`) |
 | `response_type` | `code` |
 | `pkce` | `true` |
 | `scope` | `[:openid, :email, :profile]` |
@@ -40,6 +41,11 @@ Rails.application.config.middleware.use OmniAuth::Builder do
            }
 end
 ```
+
+Discovery is `Rakomi.discover` with its checks: RFC 8414 metadata first, then the OpenID Connect discovery
+document; the exact issuer; `https` endpoints only; no redirects; at most 1 MiB per document; 10 seconds for the
+whole discovery (see the [`rakomi` README](../rakomi/README.md)). When discovery fails, the sign-in, callback or
+logout request fails with the OmniAuth failure message `discovery_failed`.
 
 `issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
 own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that
