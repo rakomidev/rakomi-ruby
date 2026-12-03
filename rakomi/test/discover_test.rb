@@ -716,6 +716,25 @@ class DiscoverTest < Minitest::Test
     assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
   end
 
+  # A transport error may quote the URL it requested, the jwks_uri of the document included: its message is
+  # escaped too.
+  def test_a_transport_error_message_is_escaped
+    config = JSON.generate(configuration)
+    transport = Object.new
+    transport.define_singleton_method(:get) do |uri|
+      raise Rakomi::DiscoveryError, "cannot reach #{uri}\u202E\u0085\n\u2028x" unless uri.to_s == CONFIG_URL
+
+      [200, config]
+    end
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert_includes error.message, "jwks: cannot reach #{JWKS_URL}\\u202E\\u0085\\u000A\\u2028x"
+    ["\u202E", "\u0085", "\n", "\u2028"].each { |raw| refute_includes error.message, raw }
+
+    transport.define_singleton_method(:get) { |uri| raise Rakomi::DiscoveryError, "down: #{uri}\u202E" }
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: transport) }
+    assert_match(/openid-configuration at .*: down: .*\\u202E\z/, error.message)
+  end
+
   def test_a_transport_answer_of_the_wrong_shape_is_refused
     [[200, nil], ["200", "{}"], nil].each do |answer|
       fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => answer)

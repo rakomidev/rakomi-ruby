@@ -301,7 +301,7 @@ module Rakomi
     rescue DeadlineExceeded
       raise
     rescue DiscoveryError => e
-      raise DiscoveryError, "#{what}: #{e.message}"
+      raise DiscoveryError, "#{what}: #{URLCheck.escape(e.message)}"
     end
 
     # Scans a body before it is parsed, as strict JSON (RFC 8259) is tokenized: strings are skipped whole, and a

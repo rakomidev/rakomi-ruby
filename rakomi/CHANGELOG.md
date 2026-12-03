@@ -38,6 +38,8 @@ thread outlives the time limit of `Rakomi.discover`.
   that stops discovery.
 - The name of a `*_endpoint` member in an error message is cut to 80 characters (`…` appended), like the other
   values from a document, as well as escaped.
+- The message of a `Rakomi::DiscoveryError` raised by the transport (a caller's own included), which may quote
+  the requested URL or the `jwks_uri` of the document, is escaped like the rest of the error message.
 
 ## 0.3.1
 
