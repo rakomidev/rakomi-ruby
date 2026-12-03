@@ -110,16 +110,19 @@ module OmniAuth
           land(issuer, flight)
         end
 
-        # Keeps the flight's discovery, if any, ends the flight and wakes the requests waiting for it.
+        # Keeps the flight's discovery, if any, ends the flight and wakes the requests waiting for it. A flight
+        # given up by a waiting request (it took longer than WAIT_LIMIT) is no longer the issuer's flight: its
+        # discovery, older than the one that replaced it, is not kept.
         def land(issuer, flight)
           @mutex.synchronize do
-            if flight.discovery
+            current = @flights[issuer].equal?(flight)
+            if flight.discovery && current
               @entries.delete(issuer)
               @entries.shift while @entries.size >= MAX_ENTRIES
               @entries[issuer] = [flight.discovery, now + TTL]
             end
             flight.done = true
-            @flights.delete(issuer) if @flights[issuer].equal?(flight)
+            @flights.delete(issuer) if current
             @landed.broadcast
           end
         end

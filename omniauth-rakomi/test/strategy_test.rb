@@ -684,6 +684,30 @@ class StrategyTest < Minitest::Test
     cache.send(:remove_method, :original_wait_limit)
   end
 
+  # A discovery that lands after a waiting request gave it up does not replace the newer one kept in its place.
+  def test_a_discovery_landing_after_it_was_given_up_is_not_kept
+    cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
+    cache.send(:alias_method, :original_wait_limit, :wait_limit)
+    cache.define_method(:wait_limit) { 0.2 }
+    started = Queue.new
+    release = Queue.new
+    calls = with_held_first_discover(started, release)
+    stale = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    started.pop
+    waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    assert waiter.join(5), "the waiting request hung"
+    release << :go
+    assert stale.join(5), "the given-up discovery did not end"
+    refute_same waiter.value, stale.value
+    assert_same waiter.value, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_equal 2, calls.size
+    assert_empty cache_flights
+  ensure
+    stale&.kill&.join
+    cache.send(:alias_method, :wait_limit, :original_wait_limit)
+    cache.send(:remove_method, :original_wait_limit)
+  end
+
   def test_issuer_can_be_overridden
     @strategy_options = { issuer: "https://id.example.com" }
     authorize_redirect
