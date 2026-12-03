@@ -2,7 +2,47 @@
 
 require "minitest/autorun"
 require "rack/test"
+require "socket"
 require "omniauth-rakomi"
+
+# A plain-http server on 127.0.0.1 that answers every request with the block's raw response and records what it
+# received, for tests of the real HTTP stack of rack-oauth2 and openid_connect.
+class RecordingServer
+  attr_reader :port, :received
+
+  def initialize(&answer)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @received = Queue.new
+    @thread = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        socket = @server.accept
+        begin
+          data = +""
+          data << socket.readpartial(65_536) until (head_end = data.index("\r\n\r\n"))
+          length = data[/^content-length: *(\d+)/i, 1].to_i
+          data << socket.readpartial(65_536) while data.bytesize < head_end + 4 + length
+          @received << data
+          socket.write(answer.call(data))
+        rescue IOError, SystemCallError
+          nil
+        ensure
+          socket.close
+        end
+      end
+    end
+  end
+
+  def url(path)
+    "http://127.0.0.1:#{@port}#{path}"
+  end
+
+  def close
+    @thread.kill
+    @server.close
+  end
+end
 
 OmniAuth.config.logger = Logger.new(IO::NULL)
 OmniAuth.config.request_validation_phase = nil
@@ -254,6 +294,61 @@ class StrategyTest < Minitest::Test
     failing_discovery
     get "/auth/rakomi/logout", {}, "rack.session" => {}
     assert_discovery_failed
+  end
+
+  def redirect_answer(status, location)
+    "HTTP/1.1 #{status} Redirect\r\nLocation: #{location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  end
+
+  # rack-oauth2 and openid_connect build their Faraday clients without the follow_redirects middleware, so a
+  # redirect from the token endpoint ends the callback with a failure: the code, the code_verifier and the client
+  # credentials never reach the Location host.
+  def test_a_redirect_from_the_token_endpoint_is_not_followed
+    elsewhere = RecordingServer.new { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }
+    [302, 307, 308].each do |status|
+      token = RecordingServer.new { redirect_answer(status, elsewhere.url("/steal")) }
+      token_endpoint = token.url("/oauth/token")
+      test = self
+      Rakomi.singleton_class.send(:remove_method, :discover)
+      Rakomi.define_singleton_method(:discover) do |issuer, **|
+        discovery = test.discovery_for(issuer)
+        Rakomi::Discovery.new(configuration: discovery.configuration.merge("token_endpoint" => token_endpoint),
+                              jwks: discovery.jwks)
+      end
+      OmniAuth::Rakomi::DiscoveryCache.clear
+      @strategy_options = { issuer: ISSUER, client_options: CLIENT_OPTIONS.merge(secret: "client-secret") }
+      get "/auth/rakomi/callback", { "code" => "the-code", "state" => "s" },
+          "rack.session" => { "omniauth.state" => "s", "omniauth.pkce.verifier" => "the-verifier" }
+
+      assert_equal 302, last_response.status, status
+      assert_equal "/auth/failure", URI(last_response.headers["Location"]).path, status
+      assert_equal 1, token.received.size, status
+      sent = token.received.pop
+      assert_match(/code=the-code/, sent, status)
+      assert_match(/code_verifier=the-verifier/, sent, status)
+      assert_match(/^Authorization: Basic /i, sent, status)
+      assert_equal 0, elsewhere.received.size, status
+    ensure
+      token&.close
+    end
+  ensure
+    elsewhere&.close
+  end
+
+  def test_a_redirect_from_the_userinfo_endpoint_is_not_followed
+    elsewhere = RecordingServer.new { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }
+    [302, 307, 308].each do |status|
+      userinfo = RecordingServer.new { redirect_answer(status, elsewhere.url("/steal")) }
+      client = OpenIDConnect::Client.new(identifier: "client-123", userinfo_endpoint: userinfo.url("/oauth/userinfo"))
+      access_token = OpenIDConnect::AccessToken.new(access_token: "the-access-token", client: client)
+      assert_raises(OpenIDConnect::HttpError, status.to_s) { access_token.userinfo! }
+      assert_match(/^Authorization: Bearer the-access-token\r$/i, userinfo.received.pop, status)
+      assert_equal 0, elsewhere.received.size, status
+    ensure
+      userinfo&.close
+    end
+  ensure
+    elsewhere&.close
   end
 
   def test_the_token_request_form_encodes_the_client_credentials
