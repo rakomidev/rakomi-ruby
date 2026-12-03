@@ -45,7 +45,9 @@ end
 Discovery is `Rakomi.discover` with its checks: RFC 8414 metadata first, then the OpenID Connect discovery
 document; the exact issuer; `https` endpoints only; no redirects; at most 1 MiB per document; 10 seconds for the
 whole discovery (see the [`rakomi` README](../rakomi/README.md)). When discovery fails, the sign-in, callback or
-logout request fails with the OmniAuth failure message `discovery_failed`.
+logout request fails with the OmniAuth failure message `discovery_failed`. A successful discovery is kept per
+issuer for 5 minutes (`OmniAuth::Rakomi::DiscoveryCache::TTL`, at most 32 issuers), so a new signing key is used
+at most 5 minutes after the issuer publishes it; a failed one is not kept.
 
 `issuer` has no default and is never looked up from anything else. Every environment of a Rakomi tenant is its
 own issuer with its own keys; the strategy discovers the endpoints and keys of the issuer you set and checks that
@@ -54,6 +56,16 @@ with no user information, query or fragment; `http` only for `localhost`) the st
 `OmniAuth::Rakomi::ConfigurationError` when it is built, before any network call; with `OmniAuth::Builder` that
 is the first request through it. When you set options in a `setup` phase, a sign-in, callback or logout request
 without a valid issuer fails with the OmniAuth failure message `missing_issuer` or `invalid_issuer`.
+
+### Redirects from the token and userinfo endpoints
+
+The token request (`rack-oauth2`) and the userinfo request (`openid_connect`) go through Faraday clients built
+without the `follow_redirects` middleware, so a 3xx answer from either endpoint ends the callback with an OmniAuth
+failure and is never followed; the tests cover 302, 307 and 308. Do not add `follow_redirects` through
+`Rack::OAuth2.http_config` or `OpenIDConnect.http_config` (or any other global Faraday configuration they pick
+up): a followed 307 or 308 resends the token request, with the authorization code and the PKCE `code_verifier`,
+to the host named in `Location`, and a followed userinfo request carries the access token there. The logout is a
+browser redirect to `end_session_endpoint`; the strategy makes no request to it.
 
 OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that request against CSRF (in Rails, with
 `omniauth-rails_csrf_protection`). After the callback, `request.env["omniauth.auth"]` holds the user, with

@@ -38,6 +38,43 @@ module OmniAuth
       end
     end
 
+    # Rakomi.discover results by issuer, each kept for TTL seconds, so that a sign-in does not fetch the metadata
+    # and the keys on every request. A failed discovery is not kept. At most MAX_ENTRIES issuers are kept; the
+    # oldest goes first.
+    module DiscoveryCache
+      TTL = 300
+      MAX_ENTRIES = 32
+
+      @entries = {}
+      @mutex = Mutex.new
+
+      class << self
+        # The discovery of the issuer: the kept one while it is younger than TTL, otherwise a new Rakomi.discover.
+        def fetch(issuer)
+          @mutex.synchronize do
+            discovery, expires_at = @entries[issuer]
+            return discovery if discovery && expires_at > now
+          end
+
+          discovery = ::Rakomi.discover(issuer)
+          @mutex.synchronize do
+            @entries.delete(issuer)
+            @entries.shift while @entries.size >= MAX_ENTRIES
+            @entries[issuer] = [discovery, now + TTL]
+          end
+          discovery
+        end
+
+        def clear
+          @mutex.synchronize { @entries.clear }
+        end
+
+        def now
+          Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+      end
+    end
+
     # The endpoints and keys of a Rakomi.discover result, in the shape omniauth_openid_connect reads.
     class DiscoveredConfig
       def initialize(discovery)
@@ -115,9 +152,10 @@ module OmniAuth
       end
 
       # Discovery goes through Rakomi.discover: RFC 8414 metadata, then OpenID Connect discovery, with the
-      # checks of the rakomi gem (exact issuer, https endpoints, no redirects, 1 MiB, one deadline).
+      # checks of the rakomi gem (exact issuer, https endpoints, no redirects, 1 MiB, one deadline). The result
+      # is kept for OmniAuth::Rakomi::DiscoveryCache::TTL seconds per issuer.
       def config
-        @config ||= OmniAuth::Rakomi::DiscoveredConfig.new(::Rakomi.discover(options.issuer))
+        @config ||= OmniAuth::Rakomi::DiscoveredConfig.new(OmniAuth::Rakomi::DiscoveryCache.fetch(options.issuer))
       end
 
       # omniauth_openid_connect finds an issuer through WebFinger on client_options.host when none is set.
