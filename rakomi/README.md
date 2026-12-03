@@ -59,7 +59,10 @@ It raises `Rakomi::DiscoveryError` when:
 - the JWKS has no keys;
 - the time is up.
 
-Both errors are subclasses of `Rakomi::Error`.
+Both errors are subclasses of `Rakomi::Error`. Their messages never echo a URL read from a document (they name
+the field), show an issuer or request URL without user information and cut to 80 characters, and write every
+control, format (bidi included), line or paragraph separator character and every byte that is not valid UTF-8
+of a text from the document or the issuer as an escape (`\u202E`, `\xFF`).
 
 ### Your own transport
 

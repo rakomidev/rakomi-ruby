@@ -76,13 +76,36 @@ module Rakomi
       LOOPBACK_HOSTS.include?(host)
     end
 
-    # The value as it may appear in an error message: no user information, at most 80 characters, quoted.
+    # Characters never written as they are in an error message: controls (Cc, 0x7F and C1 included), format
+    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp).
+    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/
+
+    # The value as it may appear in an error message: no user information, at most 80 characters, quoted and
+    # escaped.
     def show(value)
       return "a #{value.class}" unless value.is_a?(String)
 
-      text = value.sub(%r{\A([^:/?#]*://)[^/?#]*@}, '\1')
-      text = "#{text[0, SHOWN_LENGTH]}…" if text.length > SHOWN_LENGTH
-      text.inspect
+      text = value.b.sub(%r{\A([^:/?#]*://)[^/?#]*@}n, '\1').force_encoding(Encoding::UTF_8)
+      cut = text.length > SHOWN_LENGTH
+      text = text[0, SHOWN_LENGTH] if cut
+      %("#{escape(text)}#{"…" if cut}")
+    end
+
+    # Text read from a document or passed in as the issuer, safe to put in a message: a backslash and a double
+    # quote are escaped, a character of UNSAFE is written as \uXXXX (\u{XXXXX} above U+FFFF) and a byte that is
+    # not valid UTF-8 (a lone surrogate included) as \xXX.
+    def escape(value)
+      value.to_s.dup.force_encoding(Encoding::UTF_8).each_char.map do |char|
+        if !char.valid_encoding?
+          char.bytes.map { |byte| format("\\x%02X", byte) }.join
+        elsif char == "\\" || char == '"'
+          "\\#{char}"
+        elsif char.match?(UNSAFE)
+          format(char.ord > 0xFFFF ? "\\u{%X}" : "\\u%04X", char.ord)
+        else
+          char
+        end
+      end.join
     end
   end
   private_constant :URLCheck
@@ -134,8 +157,12 @@ module Rakomi
 
     # Checks the issuer passed in by the caller and returns it parsed. Raises Rakomi::ConfigurationError.
     def issuer_uri(issuer)
-      raise ConfigurationError, MISSING_ISSUER if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
+      raise ConfigurationError, MISSING_ISSUER if issuer.nil?
       raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
+      unless issuer.encoding.ascii_compatible? && issuer.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
+      end
+      raise ConfigurationError, MISSING_ISSUER if issuer.strip.empty?
       if issuer.match?(/[[:space:][:cntrl:]]/)
         raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
       end
@@ -247,7 +274,9 @@ module Rakomi
       end
 
       configuration.each do |field, value|
-        check_url(value, field, what, loopback_issuer) if field == "jwks_uri" || field.end_with?("_endpoint")
+        next unless field == "jwks_uri" || field.end_with?("_endpoint")
+
+        check_url(value, URLCheck.escape(field), what, loopback_issuer)
       end
     end
 
@@ -257,7 +286,7 @@ module Rakomi
     end
 
     # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
-    # itself never appears in the error message.
+    # itself never appears in the error message; `field` comes escaped.
     def check_url(value, field, what, loopback_issuer)
       raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
       raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)

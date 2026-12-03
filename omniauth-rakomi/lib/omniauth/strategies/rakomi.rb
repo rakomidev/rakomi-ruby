@@ -28,7 +28,7 @@ module OmniAuth
       # Rakomi.discover: an https URL with a host and no user information, query or fragment; http only for
       # localhost, 127.0.0.1 or [::1].
       def check!(issuer)
-        if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
+        if issuer.nil? || (issuer.is_a?(String) && issuer.valid_encoding? && issuer.strip.empty?)
           raise ConfigurationError.new(MISSING, :missing_issuer)
         end
 

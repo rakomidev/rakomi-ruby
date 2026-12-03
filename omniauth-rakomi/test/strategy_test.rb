@@ -164,6 +164,15 @@ class StrategyTest < Minitest::Test
     assert_issuer_refused({ issuer: "https://api.rakomi.com/t/tn_ x" }, /issuer is not a valid URL/)
   end
 
+  def test_refuses_an_issuer_that_is_not_valid_utf8_with_the_bytes_escaped
+    error = assert_raises(OmniAuth::Rakomi::ConfigurationError) do
+      Rack::MockRequest.new(build_app(issuer: "#{ISSUER}\xFF\u202E".dup.force_encoding(Encoding::UTF_8))).get("/")
+    end
+    assert_match(/issuer is not a valid URL/, error.message)
+    assert_includes error.message, '\xFF\u202E'
+    assert_empty @discovered_issuers
+  end
+
   def test_refuses_an_http_issuer_other_than_localhost
     assert_issuer_refused({ issuer: ISSUER.sub("https:", "http:") }, /issuer must be an https URL/)
     assert_issuer_refused({ issuer: "api.rakomi.com/t/tn_x" }, /issuer must be an https URL/)

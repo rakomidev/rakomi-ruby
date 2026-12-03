@@ -419,6 +419,66 @@ class DiscoverTest < Minitest::Test
     assert_operator error.message.length, :<, 300
   end
 
+  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls) and line or paragraph separators
+  # from the document or the issuer are written as escapes, never as they are.
+  UNSAFE_CHARACTERS = { "\u007F" => '\u007F', "\u0085" => '\u0085', "\u009B" => '\u009B', "\u202E" => '\u202E',
+                        "\u2028" => '\u2028', "\u2029" => '\u2029', "\u0000" => '\u0000', "\e" => '\u001B',
+                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}' }.freeze
+
+  def assert_escaped(message, raw, escaped)
+    refute_includes message, raw, escaped
+    assert_includes message, escaped
+  end
+
+  def test_escapes_unsafe_characters_of_a_document_issuer
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = as_fake(as_metadata("issuer" => "https://evil.example.com/a#{raw}b"))
+      error = assert_raises(Rakomi::DiscoveryError, escaped) { Rakomi.discover(ISSUER, http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_includes error.message, %("https://evil.example.com/a#{escaped}b")
+      assert_equal [AS_URL], fake.requested
+    end
+  end
+
+  def test_escapes_unsafe_characters_of_a_document_field_name
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = as_fake(as_metadata("a#{raw}_endpoint" => 1))
+      error = assert_raises(Rakomi::DiscoveryError, escaped) { Rakomi.discover(ISSUER, http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_match(/a#{Regexp.escape(escaped)}_endpoint must be a string/, error.message)
+    end
+  end
+
+  def test_escapes_unsafe_characters_of_the_issuer_passed_in
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, escaped) { Rakomi.discover("#{ISSUER}#{raw}x", http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_empty fake.requested
+    end
+  end
+
+  def test_escapes_an_issuer_that_is_not_valid_utf8
+    ["#{ISSUER}\xFF".dup.force_encoding(Encoding::UTF_8), "#{ISSUER}\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8),
+     "#{ISSUER}\xFF".b, ISSUER.encode(Encoding::UTF_16LE)].each do |issuer|
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, issuer.inspect) { Rakomi.discover(issuer, http: fake) }
+      assert_match(/issuer is not a valid URL/, error.message)
+      assert_predicate error.message, :valid_encoding?
+      assert_empty fake.requested
+    end
+    error = assert_raises(Rakomi::ConfigurationError) do
+      Rakomi.discover("#{ISSUER}\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8), http: http)
+    end
+    assert_includes error.message, '\xED\xA0\x80'
+  end
+
+  def test_a_quote_or_backslash_cannot_end_the_quoted_issuer
+    fake = as_fake(as_metadata("issuer" => %(https://evil.example.com/"\\x)))
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: fake) }
+    assert_includes error.message, %("https://evil.example.com/\\"\\\\x")
+  end
+
   def test_a_redirect_is_not_followed
     fake = FakeHTTP.new(AS_URL => [302, ""], CONFIG_URL => [301, ""])
     assert_refused(/answered HTTP 301/) { Rakomi.discover(ISSUER, http: fake) }
