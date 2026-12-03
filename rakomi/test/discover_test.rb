@@ -379,6 +379,19 @@ class DiscoverTest < Minitest::Test
 
   # The UTF-8 check runs before the scan: a body that is not valid UTF-8 moves on even when the scan alone would
   # stop discovery (too deep, unpaired surrogate escape), whichever comes first in the body.
+  # Only JSON whitespace (space, tab, line feed, carriage return) may come before the "{" of an object. A body
+  # starting with any other space (form feed, vertical tab, NBSP, U+2028, a byte order mark) is not JSON: it moves
+  # on, however deep it nests.
+  def test_only_json_whitespace_may_come_before_an_object
+    ["\f", "\v", "\u00A0", "\u2028", "\u3000", "\uFEFF", "\u0085"].each do |space|
+      body = "#{space}#{nested_object(200)}"
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body[0].inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body[0].inspect
+    end
+    assert_stops_at_authorization_server(" \t\n\r#{nested_object(200)}", /nested too deep/)
+  end
+
   def test_the_utf8_check_runs_before_the_scan
     [+"{\"a\":\"\\ud800\",\"x\":\"\xFF\"}", +"{\"x\":\"\xFF\",\"a\":\"\\udc00\"}",
      +"{\"a\":#{"[" * 200}\"\xC3\"", +"\xFF{\"a\":#{"[" * 200}"].each do |body|

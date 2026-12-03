@@ -24,6 +24,9 @@ thread outlives the time limit of `Rakomi.discover`.
   every array, hash and string in them.
 - The UTF-8 check runs before the scan, as in every Rakomi SDK: a body that is not valid UTF-8 moves on to the
   next URL even when it also nests too deep or holds an unpaired surrogate escape (now tested).
+- "Starts as a JSON object" means `{` after JSON whitespace only (space, tab, line feed, carriage return), as in
+  every Rakomi SDK: a body starting with a form feed, vertical tab, NBSP, U+2028 or a byte order mark is not
+  JSON and moves on (now tested).
 
 ## 0.3.1
 
