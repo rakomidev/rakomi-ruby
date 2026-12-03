@@ -2,7 +2,45 @@
 
 require "minitest/autorun"
 require "json"
+require "socket"
 require "rakomi"
+
+# A plain-http server on 127.0.0.1 that hands every connection to the block, for tests of the real transport.
+class LocalServer
+  attr_reader :port, :requests
+
+  def initialize(&handler)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @requests = Queue.new
+    @thread = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        client = @server.accept
+        Thread.new(client) do |socket|
+          Thread.current.report_on_exception = false
+          head = +""
+          head << socket.readpartial(4096) until head.include?("\r\n\r\n")
+          @requests << head
+          handler.call(socket, head)
+        rescue IOError, SystemCallError
+          nil
+        ensure
+          socket.close unless socket.closed?
+        end
+      end
+    end
+  end
+
+  def url(path = "/")
+    "http://127.0.0.1:#{@port}#{path}"
+  end
+
+  def close
+    @thread.kill
+    @server.close
+  end
+end
 
 class FakeHTTP
   attr_reader :requested
@@ -390,11 +428,52 @@ class DiscoverTest < Minitest::Test
   def test_running_out_of_time_stops_discovery
     fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
     def fake.get(uri)
+      answer = super
       sleep 0.05
-      super
+      answer
     end
     assert_refused(/timed out/) { Rakomi.discover(ISSUER, timeout: 0.02, http: fake) }
     assert_equal [AS_URL], fake.requested
+  end
+
+  # The caller's own transport gets the same deadline as the built-in one: a hanging get is abandoned.
+  def test_a_callers_transport_is_bound_by_the_deadline
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
+    def fake.get(uri)
+      super
+      sleep 5
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_refused(/timed out after 0.2 s/) { Rakomi.discover(ISSUER, timeout: 0.2, http: fake) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 1.0
+    assert_equal [AS_URL], fake.requested
+  end
+
+  def test_a_body_over_1_mib_from_a_callers_transport_is_refused
+    big = JSON.generate(configuration("padding" => "x" * Rakomi::HTTPClient::MAX_BODY_BYTES))
+    fake = FakeHTTP.new(AS_URL => [200, big], CONFIG_URL => [200, big])
+    assert_refused(/openid-configuration at .* exceeds 1048576 bytes/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_a_body_over_1_mib_moves_on_to_the_next_url
+    big = JSON.generate(as_metadata("padding" => "é" * (Rakomi::HTTPClient::MAX_BODY_BYTES / 2)))
+    fake = FakeHTTP.new(AS_URL => [200, big], CONFIG_URL => [200, JSON.generate(configuration)],
+                        JWKS_URL => [200, JSON.generate(jwks)])
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+  end
+
+  def test_a_jwks_over_1_mib_is_refused
+    keys = { "keys" => [jwks["keys"].first.merge("n" => "A" * Rakomi::HTTPClient::MAX_BODY_BYTES)] }
+    assert_refused(/\Ajwks exceeds 1048576 bytes\z/) { Rakomi.discover(ISSUER, http: http(configuration, keys)) }
+  end
+
+  def test_a_transport_answer_of_the_wrong_shape_is_refused
+    [[200, nil], ["200", "{}"], nil].each do |answer|
+      fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => answer)
+      assert_refused(/the transport did not return \[Integer, String\]/) { Rakomi.discover(ISSUER, http: fake) }
+    end
   end
 
   def test_refuses_a_non_positive_timeout_before_any_request
@@ -409,6 +488,29 @@ class DiscoverTest < Minitest::Test
       fake = http
       assert_raises(Rakomi::ConfigurationError, issuer) { Rakomi.discover(issuer, http: fake) }
       assert_empty fake.requested, issuer
+    end
+  end
+
+  LOOPBACK_LOOKALIKES = %w[127.0.0.1.evil.com 127.0.0.1.evil.com:3001 localhost.evil.com [::ffff:127.0.0.1]
+                           [::ffff:127.0.0.1]:3001 [::FFFF:7f00:1]].freeze
+
+  def test_refuses_http_issuer_on_a_loopback_lookalike
+    LOOPBACK_LOOKALIKES.each do |host|
+      issuer = "http://#{host}/t/tn_x"
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, issuer) { Rakomi.discover(issuer, http: fake) }
+      assert_match(/issuer must be an https URL/, error.message, issuer)
+      assert_empty fake.requested, issuer
+    end
+  end
+
+  def test_a_loopback_issuer_refuses_http_on_a_loopback_lookalike
+    issuer = "http://127.0.0.1:3001/t/tn_x"
+    LOOPBACK_LOOKALIKES.each do |host|
+      config = configuration("issuer" => issuer, "jwks_uri" => "http://127.0.0.1:3001/jwks.json",
+                             "token_endpoint" => "http://#{host}/oauth/token")
+      fake = FakeHTTP.new("#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(config)])
+      assert_refused(/token_endpoint must be an https URL/) { Rakomi.discover(issuer, http: fake) }
     end
   end
 
@@ -461,7 +563,7 @@ class HTTPClientTest < Minitest::Test
       assert Rakomi::HTTPClient.permitted?(URI(url)), url
     end
     %w[http://api.rakomi.com/x http://localhost.example.com/x http://127.0.0.2/x http://[::2]/x ftp://localhost/x
-       https:/x].each do |url|
+       https:/x http://127.0.0.1.evil.com/x http://[::ffff:127.0.0.1]/x http://[::ffff:127.0.0.1]:3001/x].each do |url|
       refute Rakomi::HTTPClient.permitted?(URI(url)), url
     end
   end
@@ -553,6 +655,137 @@ class HTTPClientTest < Minitest::Test
     client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.02))
     error = assert_raises(Rakomi::DiscoveryError) { client.send(:read_body, http, response) }
     assert_match(/timed out/, error.message)
+  end
+
+  def elapsed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  # Each read gets an answer before read_timeout, so only a deadline over the whole request can stop it.
+  def test_a_server_sending_its_headers_slowly_is_cut_off_at_the_deadline
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.3))
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) { client.get(URI(server.url("/x"))) }
+      assert_match(/timed out/, error.message)
+    end
+    assert_operator took, :<, 1.0
+  ensure
+    server&.close
+  end
+
+  def test_a_server_sending_its_body_slowly_is_cut_off_at_the_deadline
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+      60.times do
+        socket.write(" ")
+        sleep 0.05
+      end
+    end
+    client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.3))
+    took = elapsed do
+      assert_raises(Rakomi::DiscoveryError) { client.get(URI(server.url("/x"))) }
+    end
+    assert_operator took, :<, 1.0
+  ensure
+    server&.close
+  end
+
+  def test_the_deadline_bounds_a_call_that_cannot_be_interrupted
+    deadline = Rakomi::Deadline.new(0.2)
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) do
+        deadline.run do
+          Thread.handle_interrupt(Object => :never) { sleep 2 }
+        end
+      end
+      assert_match(/timed out after 0.2 s/, error.message)
+    end
+    assert_operator took, :<, 1.0
+  end
+
+  def test_run_returns_the_value_or_raises_what_the_block_raised
+    deadline = Rakomi::Deadline.new(5)
+    assert_equal 42, deadline.run { 42 }
+    error = assert_raises(Rakomi::DiscoveryError) { deadline.run { raise Rakomi::DiscoveryError, "boom" } }
+    assert_equal "boom", error.message
+  end
+
+  def test_asks_for_an_uncompressed_json_body
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    end
+    assert_equal [200, "{}"], Rakomi::HTTPClient.new.get(URI(server.url("/x")))
+    head = server.requests.pop
+    assert_match(/^Accept-Encoding: identity\r$/i, head)
+    assert_match(%r{^Accept: application/json\r$}i, head)
+  ensure
+    server&.close
+  end
+
+  def test_a_compressed_body_is_not_inflated
+    gzipped = Zlib.gzip("{}")
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: #{gzipped.bytesize}\r\n" \
+                   "Connection: close\r\n\r\n#{gzipped}")
+    end
+    assert_equal [200, gzipped.b], Rakomi::HTTPClient.new.get(URI(server.url("/x"))).then { |s, b| [s, b.b] }
+  ensure
+    server&.close
+  end
+
+  def test_wraps_protocol_failures
+    {
+      "garbage\r\n\r\n" => /request failed: Net::HTTPBadResponse/,
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" => /request failed: Net::HTTPBadResponse/,
+      "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc" => /request failed: EOFError/
+    }.each do |answer, pattern|
+      server = LocalServer.new { |socket, _head| socket.write(answer) }
+      error = assert_raises(Rakomi::DiscoveryError, answer) { Rakomi::HTTPClient.new.get(URI(server.url("/x"))) }
+      assert_match pattern, error.message
+    ensure
+      server&.close
+    end
+  end
+
+  def test_wraps_zlib_and_protocol_errors_raised_by_net_http
+    [Zlib::DataError.new("x"), Net::ProtocolError.new("x"), Net::HTTPBadResponse.new("x"),
+     Net::HTTPHeaderSyntaxError.new("x"), OpenSSL::SSL::SSLError.new("x")].each do |raised|
+      with_net_http_start(->(*_args, **_kwargs) { raise raised }) do
+        error = assert_raises(Rakomi::DiscoveryError) { Rakomi::HTTPClient.new.get(URI("https://api.rakomi.com/x")) }
+        assert_equal "request failed: #{raised.class}", error.message
+      end
+    end
+  end
+
+  # One deadline for the whole Rakomi.discover call: the slow first document uses it up, the second discovery
+  # URL is never tried.
+  def test_the_whole_discover_call_takes_at_most_the_timeout
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    issuer = "http://127.0.0.1:#{server.port}/t/tn_x"
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(issuer, timeout: 0.4) }
+      assert_match(/timed out after 0.4 s/, error.message)
+    end
+    assert_operator took, :<, 1.2
+    assert_equal 1, server.requests.size
+    assert_match %r{\AGET /\.well-known/oauth-authorization-server/t/tn_x }, server.requests.pop
+  ensure
+    server&.close
   end
 
   private

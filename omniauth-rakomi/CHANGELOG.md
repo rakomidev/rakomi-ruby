@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1
+
+- Requires `rakomi` 0.3.1: the discovery time limit covers each request from start to end.
+- A discovery result is kept per issuer for 5 minutes (at most 32 issuers), so sign-in, callback and logout
+  requests no longer fetch the metadata and the keys every time. A failed discovery is not kept.
+- The README states that the token and userinfo requests follow no redirects (checked for `rack-oauth2` 2.3.0
+  and `openid_connect` 2.5.0) and that `follow_redirects` must not be added through `Rack::OAuth2.http_config`
+  or `OpenIDConnect.http_config`. Tests cover a 302, 307 and 308 from the token and userinfo endpoints.
+- Tests: a failed discovery fails the callback and the logout with `discovery_failed`; `127.0.0.1.evil.com` and
+  `[::ffff:127.0.0.1]` are refused as an `http` issuer.
+
 ## 0.3.0
 
 Security: the strategy discovers the issuer with the `rakomi` gem instead of `omniauth_openid_connect`.

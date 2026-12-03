@@ -161,7 +161,7 @@ module Rakomi
                                      [REQUIRED_AUTHORIZATION_SERVER_FIELDS, REQUIRED_FIELDS]) do |uri, what, required|
         deadline.check!
         begin
-          configuration = fetch_json(http, uri, "#{what} at #{URLCheck.show(uri.to_s)}")
+          configuration = fetch_json(http, deadline, uri, "#{what} at #{URLCheck.show(uri.to_s)}")
         rescue DeadlineExceeded
           raise
         rescue NotFound
@@ -176,7 +176,7 @@ module Rakomi
       raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
       deadline.check!
-      jwks = fetch_json(http, URI.parse(configuration["jwks_uri"]), "jwks")
+      jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
       check_jwks(jwks)
 
       Discovery.new(configuration: configuration.freeze, jwks: jwks.freeze)
@@ -194,11 +194,14 @@ module Rakomi
       end
     end
 
-    # Fetches a JSON object. Failures name `what`, never a URL read from a document.
-    def fetch_json(http, uri, what)
-      status, body = request(http, uri, what)
+    # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document.
+    def fetch_json(http, deadline, uri, what)
+      status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
       raise DiscoveryError, "#{what} answered HTTP #{status}" unless status == 200
+      if body.bytesize > HTTPClient::MAX_BODY_BYTES
+        raise DiscoveryError, "#{what} exceeds #{HTTPClient::MAX_BODY_BYTES} bytes"
+      end
 
       document = begin
         JSON.parse(body)
@@ -210,8 +213,12 @@ module Rakomi
       document
     end
 
-    def request(http, uri, what)
-      http.get(uri)
+    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String].
+    def request(http, deadline, uri, what)
+      status, body = deadline.run { http.get(uri) }
+      raise DiscoveryError, "the transport did not return [Integer, String]" unless status.is_a?(Integer) && body.is_a?(String)
+
+      [status, body]
     rescue DeadlineExceeded
       raise
     rescue DiscoveryError => e

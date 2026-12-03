@@ -2,7 +2,47 @@
 
 require "minitest/autorun"
 require "rack/test"
+require "socket"
 require "omniauth-rakomi"
+
+# A plain-http server on 127.0.0.1 that answers every request with the block's raw response and records what it
+# received, for tests of the real HTTP stack of rack-oauth2 and openid_connect.
+class RecordingServer
+  attr_reader :port, :received
+
+  def initialize(&answer)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @received = Queue.new
+    @thread = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        socket = @server.accept
+        begin
+          data = +""
+          data << socket.readpartial(65_536) until (head_end = data.index("\r\n\r\n"))
+          length = data[/^content-length: *(\d+)/i, 1].to_i
+          data << socket.readpartial(65_536) while data.bytesize < head_end + 4 + length
+          @received << data
+          socket.write(answer.call(data))
+        rescue IOError, SystemCallError
+          nil
+        ensure
+          socket.close
+        end
+      end
+    end
+  end
+
+  def url(path)
+    "http://127.0.0.1:#{@port}#{path}"
+  end
+
+  def close
+    @thread.kill
+    @server.close
+  end
+end
 
 OmniAuth.config.logger = Logger.new(IO::NULL)
 OmniAuth.config.request_validation_phase = nil
@@ -26,6 +66,7 @@ class StrategyTest < Minitest::Test
   end
 
   def setup
+    OmniAuth::Rakomi::DiscoveryCache.clear
     @discovered_issuers = []
     discovered = @discovered_issuers
     test = self
@@ -128,6 +169,13 @@ class StrategyTest < Minitest::Test
     assert_issuer_refused({ issuer: "api.rakomi.com/t/tn_x" }, /issuer must be an https URL/)
   end
 
+  def test_refuses_an_http_issuer_on_a_loopback_lookalike
+    %w[http://127.0.0.1.evil.com http://127.0.0.1.evil.com:3001/t/tn_x http://[::ffff:127.0.0.1]
+       http://[::ffff:127.0.0.1]:3001/t/tn_x].each do |issuer|
+      assert_issuer_refused({ issuer: issuer }, /issuer must be an https URL/)
+    end
+  end
+
   def test_refuses_an_issuer_with_query_fragment_or_userinfo
     assert_issuer_refused({ issuer: "#{ISSUER}?x=1" }, /query or fragment/)
     assert_issuer_refused({ issuer: "#{ISSUER}#x" }, /query or fragment/)
@@ -220,6 +268,89 @@ class StrategyTest < Minitest::Test
     Rakomi::HTTPClient.singleton_class.send(:remove_method, :original_new)
   end
 
+  def failing_discovery
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |_issuer, **|
+      raise Rakomi::DiscoveryError, "openid-configuration answered HTTP 503"
+    end
+  end
+
+  def assert_discovery_failed
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal "/auth/failure", location.path
+    assert_equal "discovery_failed", URI.decode_www_form(location.query).to_h["message"]
+    assert_kind_of Rakomi::DiscoveryError, last_request.env["omniauth.error"]
+  end
+
+  def test_a_failed_discovery_fails_the_callback
+    failing_discovery
+    get "/auth/rakomi/callback", { "code" => "c", "state" => "s" },
+        "rack.session" => { "omniauth.state" => "s", "omniauth.pkce.verifier" => "v" }
+    assert_discovery_failed
+  end
+
+  def test_a_failed_discovery_fails_the_logout
+    failing_discovery
+    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    assert_discovery_failed
+  end
+
+  def redirect_answer(status, location)
+    "HTTP/1.1 #{status} Redirect\r\nLocation: #{location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  end
+
+  # rack-oauth2 and openid_connect build their Faraday clients without the follow_redirects middleware, so a
+  # redirect from the token endpoint ends the callback with a failure: the code, the code_verifier and the client
+  # credentials never reach the Location host.
+  def test_a_redirect_from_the_token_endpoint_is_not_followed
+    elsewhere = RecordingServer.new { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }
+    [302, 307, 308].each do |status|
+      token = RecordingServer.new { redirect_answer(status, elsewhere.url("/steal")) }
+      token_endpoint = token.url("/oauth/token")
+      test = self
+      Rakomi.singleton_class.send(:remove_method, :discover)
+      Rakomi.define_singleton_method(:discover) do |issuer, **|
+        discovery = test.discovery_for(issuer)
+        Rakomi::Discovery.new(configuration: discovery.configuration.merge("token_endpoint" => token_endpoint),
+                              jwks: discovery.jwks)
+      end
+      OmniAuth::Rakomi::DiscoveryCache.clear
+      @strategy_options = { issuer: ISSUER, client_options: CLIENT_OPTIONS.merge(secret: "client-secret") }
+      get "/auth/rakomi/callback", { "code" => "the-code", "state" => "s" },
+          "rack.session" => { "omniauth.state" => "s", "omniauth.pkce.verifier" => "the-verifier" }
+
+      assert_equal 302, last_response.status, status
+      assert_equal "/auth/failure", URI(last_response.headers["Location"]).path, status
+      assert_equal 1, token.received.size, status
+      sent = token.received.pop
+      assert_match(/code=the-code/, sent, status)
+      assert_match(/code_verifier=the-verifier/, sent, status)
+      assert_match(/^Authorization: Basic /i, sent, status)
+      assert_equal 0, elsewhere.received.size, status
+    ensure
+      token&.close
+    end
+  ensure
+    elsewhere&.close
+  end
+
+  def test_a_redirect_from_the_userinfo_endpoint_is_not_followed
+    elsewhere = RecordingServer.new { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }
+    [302, 307, 308].each do |status|
+      userinfo = RecordingServer.new { redirect_answer(status, elsewhere.url("/steal")) }
+      client = OpenIDConnect::Client.new(identifier: "client-123", userinfo_endpoint: userinfo.url("/oauth/userinfo"))
+      access_token = OpenIDConnect::AccessToken.new(access_token: "the-access-token", client: client)
+      assert_raises(OpenIDConnect::HttpError, status.to_s) { access_token.userinfo! }
+      assert_match(/^Authorization: Bearer the-access-token\r$/i, userinfo.received.pop, status)
+      assert_equal 0, elsewhere.received.size, status
+    ensure
+      userinfo&.close
+    end
+  ensure
+    elsewhere&.close
+  end
+
   def test_the_token_request_form_encodes_the_client_credentials
     seen = []
     stubs = Faraday::Adapter::Test::Stubs.new do |stub|
@@ -248,6 +379,67 @@ class StrategyTest < Minitest::Test
   ensure
     Rack::OAuth2.singleton_class.send(:remove_method, :http_client)
     Rack::OAuth2.define_singleton_method(:http_client, original_client)
+  end
+
+  def with_clock(clock)
+    cache = OmniAuth::Rakomi::DiscoveryCache.singleton_class
+    cache.send(:alias_method, :original_now, :now)
+    cache.define_method(:now) { clock.call }
+    yield
+  ensure
+    cache.send(:alias_method, :now, :original_now)
+    cache.send(:remove_method, :original_now)
+  end
+
+  def sign_in_with(issuer)
+    response = Rack::MockRequest.new(build_app(issuer: issuer)).post("/auth/rakomi", "rack.session" => {})
+    assert_equal 302, response.status
+    refute_match(%r{/auth/failure}, response.headers["Location"])
+  end
+
+  # Each request runs on a fresh copy of the strategy, so without the cache every request discovered again.
+  def test_discovery_is_kept_per_issuer_for_a_bounded_time
+    time = 1000.0
+    other = "https://id.example.com"
+    with_clock(-> { time }) do
+      sign_in_with(ISSUER)
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER], @discovered_issuers
+
+      sign_in_with(other)
+      assert_equal [ISSUER, other], @discovered_issuers
+
+      time += OmniAuth::Rakomi::DiscoveryCache::TTL - 1
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER, other], @discovered_issuers
+
+      time += 2
+      sign_in_with(ISSUER)
+      assert_equal [ISSUER, other, ISSUER], @discovered_issuers
+    end
+  end
+
+  def test_the_cache_holds_a_bounded_number_of_issuers
+    limit = OmniAuth::Rakomi::DiscoveryCache::MAX_ENTRIES
+    issuers = (0..limit).map { |i| "https://id#{i}.example.com" }
+    issuers.each { |issuer| OmniAuth::Rakomi::DiscoveryCache.fetch(issuer) }
+    OmniAuth::Rakomi::DiscoveryCache.fetch(issuers.last)
+    OmniAuth::Rakomi::DiscoveryCache.fetch(issuers.first)
+    assert_equal issuers + [issuers.first], @discovered_issuers
+  end
+
+  def test_a_failed_discovery_is_not_kept
+    calls = 0
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |_issuer, **|
+      calls += 1
+      raise Rakomi::DiscoveryError, "down"
+    end
+    2.times do
+      post "/auth/rakomi", {}, "rack.session" => {}
+      assert_equal "discovery_failed", URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h["message"]
+    end
+    assert_equal 2, calls
   end
 
   def test_issuer_can_be_overridden
