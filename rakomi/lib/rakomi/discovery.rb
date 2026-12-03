@@ -230,10 +230,22 @@ module Rakomi
       deadline.check!
       raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
-      jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
-      check_jwks(jwks)
+      jwks = fetch_jwks(http, deadline, configuration["jwks_uri"])
 
       Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks)).freeze
+    end
+
+    # Fetches and checks the JWKS. A JWKS failure stops discovery; once the time is up, the failure is not
+    # reported: the time running out is.
+    def fetch_jwks(http, deadline, jwks_uri)
+      jwks = fetch_json(http, deadline, URI.parse(jwks_uri), "jwks")
+      check_jwks(jwks)
+      jwks
+    rescue DeadlineExceeded
+      raise
+    rescue DiscoveryError
+      deadline.check!
+      raise
     end
 
     # Freezes a parsed JSON value and everything in it, so that a Discovery shared between threads (a cache of
