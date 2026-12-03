@@ -40,6 +40,9 @@ thread outlives the time limit of `Rakomi.discover`.
   values from a document, as well as escaped.
 - The message of a `Rakomi::DiscoveryError` raised by the transport (a caller's own included), which may quote
   the requested URL or the `jwks_uri` of the document, is escaped like the rest of the error message.
+- `Rakomi::Deadline#run` defers an interrupt of its caller (`Thread#kill`, `Thread#raise`, `Timeout`) from
+  starting the worker until it holds it, and while it kills it: an interrupt right after the worker started no
+  longer leaves it running.
 
 ## 0.3.1
 

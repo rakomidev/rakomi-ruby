@@ -1045,6 +1045,42 @@ class HTTPClientTest < Minitest::Test
     assert_no_worker_survives([worker])
   end
 
+  # Holds a thread that has just started another one, before it can keep a reference to it, when the starting
+  # thread asks for it with Thread.current[:hold_after_start].
+  module HoldAfterStart
+    def new(*args, &block)
+      started = super
+      if Thread.current[:hold_after_start]
+        Thread.current[:hold_after_start] = false
+        Thread.current[:held] << started
+        Kernel.sleep 0.3
+      end
+      started
+    end
+  end
+  Thread.singleton_class.prepend(HoldAfterStart)
+
+  # The caller interrupted (killed, or raised in like Rack::Timeout does) right after the worker starts, before
+  # #run holds it: the worker still does not outlive #run.
+  def test_no_worker_survives_an_interrupt_right_after_it_starts
+    caller_error = Class.new(StandardError)
+    [->(thread) { thread.kill }, ->(thread) { thread.raise(caller_error, "interrupted") }].each do |interrupt|
+      held = Queue.new
+      caller = Thread.new do
+        Thread.current.report_on_exception = false
+        Thread.current[:held] = held
+        Thread.current[:hold_after_start] = true
+        Rakomi::Deadline.new(5).run { sleep 5 }
+      rescue caller_error
+        nil
+      end
+      worker = held.pop
+      interrupt.call(caller)
+      assert caller.join(2), "the caller did not end"
+      assert_no_worker_survives([worker])
+    end
+  end
+
   # The built-in transport runs each request under the deadline once: one worker per request, none left after
   # the deadline ends discovery.
   def test_the_built_in_transport_runs_each_request_in_one_worker
