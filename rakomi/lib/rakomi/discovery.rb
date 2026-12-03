@@ -226,9 +226,10 @@ module Rakomi
         check_configuration(configuration, issuer, required, what, loopback_issuer)
         break
       end
+      # Once the time is up, a failed last request is not reported: the time running out is (as before every URL).
+      deadline.check!
       raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
-      deadline.check!
       jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
       check_jwks(jwks)
 

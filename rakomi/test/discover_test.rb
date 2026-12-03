@@ -696,6 +696,54 @@ class DiscoverTest < Minitest::Test
     assert_equal [AS_URL], fake.requested
   end
 
+  # Moves Rakomi::Deadline's clock on by `skip` seconds whenever the transport answers `skip_on`, so the
+  # deadline passes while the request itself returns normally.
+  def with_clock_skipping_on(fake, skip_on, skip)
+    offset = 0
+    clock = Rakomi::Deadline.method(:now)
+    Rakomi::Deadline.singleton_class.send(:remove_method, :now)
+    Rakomi::Deadline.define_singleton_method(:now) { clock.call + offset }
+    fake.define_singleton_method(:get) do |uri|
+      answer = super(uri)
+      offset += skip if uri.to_s == skip_on
+      answer
+    end
+    yield
+  ensure
+    Rakomi::Deadline.singleton_class.send(:remove_method, :now)
+    Rakomi::Deadline.define_singleton_method(:now, clock)
+  end
+
+  # The deadline passes while a request returns normally with a failure (a status other than 200, a body over
+  # 1 MiB, a body that is not JSON): discovery stops with the timeout error, it never moves on to the next URL
+  # nor reports that failure.
+  def test_a_deadline_passed_during_a_failed_request_is_a_timeout
+    big = "{" + (" " * Rakomi::HTTPClient::MAX_BODY_BYTES) + "}"
+    [[500, "{}"], [200, big], [200, "not json"], [200, "[]"]].each do |answer|
+      fake = FakeHTTP.new(AS_URL => answer, CONFIG_URL => [200, JSON.generate(configuration)],
+                          JWKS_URL => [200, JSON.generate(jwks)])
+      with_clock_skipping_on(fake, AS_URL, 11) do
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded), answer.first.to_s) { Rakomi.discover(ISSUER, http: fake) }
+        assert_equal "discovery timed out after 10 s", error.message
+        assert_nil error.cause
+      end
+      assert_equal [AS_URL], fake.requested
+    end
+  end
+
+  # The same on the last discovery URL: the timeout error, not the last failure nor "no discovery document".
+  def test_a_deadline_passed_during_the_last_failed_request_is_a_timeout
+    [[500, "{}"], [404, "{}"], [200, "not json"]].each do |answer|
+      fake = FakeHTTP.new(AS_URL => [500, "{}"], CONFIG_URL => answer)
+      with_clock_skipping_on(fake, CONFIG_URL, 11) do
+        error = assert_raises(Rakomi.const_get(:DeadlineExceeded), answer.first.to_s) { Rakomi.discover(ISSUER, http: fake) }
+        assert_equal "discovery timed out after 10 s", error.message
+        assert_nil error.cause
+      end
+      assert_equal [AS_URL, CONFIG_URL], fake.requested
+    end
+  end
+
   # The caller's own transport gets the same deadline as the built-in one: a hanging get is abandoned.
   def test_a_callers_transport_is_bound_by_the_deadline
     fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
