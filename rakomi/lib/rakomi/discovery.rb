@@ -88,9 +88,14 @@ module Rakomi
       return "a #{value.class}" unless value.is_a?(String)
 
       text = value.b.sub(%r{\A([^:/?#]*://)[^/?#]*@}n, '\1').force_encoding(Encoding::UTF_8)
+      %("#{shorten(text)}")
+    end
+
+    # Text read from a document (a member name, for one) as it may appear in an error message: at most 80
+    # characters ("…" appended when cut) and escaped.
+    def shorten(text)
       cut = text.length > SHOWN_LENGTH
-      text = text[0, SHOWN_LENGTH] if cut
-      %("#{escape(text)}#{"…" if cut}")
+      "#{escape(cut ? text[0, SHOWN_LENGTH] : text)}#{"…" if cut}"
     end
 
     # Text read from a document or passed in as the issuer, safe to put in a message: a backslash and a double
@@ -369,7 +374,7 @@ module Rakomi
       configuration.each do |field, value|
         next unless field == "jwks_uri" || field.end_with?("_endpoint")
 
-        check_url(value, URLCheck.escape(field), what, loopback_issuer)
+        check_url(value, URLCheck.shorten(field), what, loopback_issuer)
       end
     end
 
@@ -379,7 +384,7 @@ module Rakomi
     end
 
     # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
-    # itself never appears in the error message; `field` comes escaped.
+    # itself never appears in the error message; `field` comes cut and escaped.
     def check_url(value, field, what, loopback_issuer)
       raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
       raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)

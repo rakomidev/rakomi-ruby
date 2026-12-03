@@ -626,6 +626,16 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  # A member name is cut to 80 characters like any other value from the document, then escaped.
+  def test_a_long_field_name_is_cut_and_escaped
+    name = "#{"\u202E" * 10}#{"a" * 300}_endpoint"
+    fake = as_fake(as_metadata(name => 1))
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: fake) }
+    assert_includes error.message, "#{'\u202E' * 10}#{"a" * 70}… must be a string"
+    refute_includes error.message, "\u202E"
+    refute_includes error.message, "_endpoint"
+  end
+
   def test_escapes_unsafe_characters_of_the_issuer_passed_in
     UNSAFE_CHARACTERS.each do |raw, escaped|
       fake = http

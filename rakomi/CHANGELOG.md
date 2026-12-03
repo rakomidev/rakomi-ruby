@@ -36,6 +36,8 @@ thread outlives the time limit of `Rakomi.discover`.
   json version, so the scan refuses any `/` outside a string. Before, such a document was read, and a comment
   could hide brackets or a string from the scan. A comment does not hide a depth or an unpaired surrogate escape
   that stops discovery.
+- The name of a `*_endpoint` member in an error message is cut to 80 characters (`…` appended), like the other
+  values from a document, as well as escaped.
 
 ## 0.3.1
 
