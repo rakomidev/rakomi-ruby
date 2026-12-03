@@ -645,6 +645,19 @@ class DiscoverTest < Minitest::Test
     end
   end
 
+  # The issuer is checked as UTF-8 whatever its encoding: a space or control character hidden in a binary or
+  # ISO-8859-1 string is found by the same check as in a UTF-8 one.
+  def test_an_issuer_in_another_encoding_is_checked_as_utf8
+    ["\xC2\xA0", "\xC2\x85", "\xE2\x80\xA8", "\t"].each do |raw|
+      [Encoding::BINARY, Encoding::ISO_8859_1, Encoding::UTF_8].each do |encoding|
+        assert_issuer_refused(+"#{ISSUER}#{raw}x".force_encoding(encoding), /issuer is not a valid URL/)
+      end
+    end
+    assert_issuer_refused(+" \t".b, /issuer is required/)
+    fake = http
+    assert_equal ISSUER, Rakomi.discover(ISSUER.b, http: fake).issuer
+  end
+
   def test_escapes_an_issuer_that_is_not_valid_utf8
     ["#{ISSUER}\xFF".dup.force_encoding(Encoding::UTF_8), "#{ISSUER}\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8),
      "#{ISSUER}\xFF".b, ISSUER.encode(Encoding::UTF_16LE)].each do |issuer|

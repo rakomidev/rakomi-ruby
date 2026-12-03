@@ -43,6 +43,9 @@ thread outlives the time limit of `Rakomi.discover`.
 - `Rakomi::Deadline#run` defers an interrupt of its caller (`Thread#kill`, `Thread#raise`, `Timeout`) from
   starting the worker until it holds it, and while it kills it: an interrupt right after the worker started no
   longer leaves it running.
+- The issuer passed in is checked as UTF-8 by every check, whatever its encoding: the UTF-8 check, the blank
+  check and the space and control character check read the same text, so a binary or ISO-8859-1 issuer holding
+  NBSP, NEL or U+2028 is refused as not a valid URL, like a UTF-8 one.
 
 ## 0.3.1
 

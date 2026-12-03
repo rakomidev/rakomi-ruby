@@ -183,23 +183,25 @@ module Rakomi
     def issuer_uri(issuer)
       raise ConfigurationError, MISSING_ISSUER if issuer.nil?
       raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
-      unless issuer.encoding.ascii_compatible? && issuer.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+      # Every check below reads the same text: the issuer as UTF-8, whatever encoding it was passed in.
+      text = issuer.dup.force_encoding(Encoding::UTF_8)
+      unless issuer.encoding.ascii_compatible? && text.valid_encoding?
         raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
       end
-      raise ConfigurationError, MISSING_ISSUER if issuer.strip.empty?
-      if issuer.match?(/[[:space:][:cntrl:]]/)
-        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
+      raise ConfigurationError, MISSING_ISSUER if text.strip.empty?
+      if text.match?(/[[:space:][:cntrl:]]/)
+        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(text)}"
       end
-      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(issuer)
-      raise ConfigurationError, "issuer must not carry a query or fragment" if issuer.match?(/[?#]/)
+      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(text)
+      raise ConfigurationError, "issuer must not carry a query or fragment" if text.match?(/[?#]/)
 
-      scheme, host = URLCheck.parse(issuer)
-      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}" unless scheme
+      scheme, host = URLCheck.parse(text)
+      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}" unless scheme
       if scheme == "http" && !URLCheck.loopback?(host)
-        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}"
+        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}"
       end
 
-      URI.parse(issuer)
+      URI.parse(text)
     end
 
     # Reads the metadata from the first discovery URL that answers HTTP 200 with a JSON object; that document
