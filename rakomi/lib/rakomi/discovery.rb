@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "strscan"
 require "uri"
 
 module Rakomi
@@ -76,13 +77,36 @@ module Rakomi
       LOOPBACK_HOSTS.include?(host)
     end
 
-    # The value as it may appear in an error message: no user information, at most 80 characters, quoted.
+    # Characters never written as they are in an error message: controls (Cc, 0x7F and C1 included), format
+    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp).
+    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/
+
+    # The value as it may appear in an error message: no user information, at most 80 characters, quoted and
+    # escaped.
     def show(value)
       return "a #{value.class}" unless value.is_a?(String)
 
-      text = value.sub(%r{\A([^:/?#]*://)[^/?#]*@}, '\1')
-      text = "#{text[0, SHOWN_LENGTH]}…" if text.length > SHOWN_LENGTH
-      text.inspect
+      text = value.b.sub(%r{\A([^:/?#]*://)[^/?#]*@}n, '\1').force_encoding(Encoding::UTF_8)
+      cut = text.length > SHOWN_LENGTH
+      text = text[0, SHOWN_LENGTH] if cut
+      %("#{escape(text)}#{"…" if cut}")
+    end
+
+    # Text read from a document or passed in as the issuer, safe to put in a message: a backslash and a double
+    # quote are escaped, a character of UNSAFE is written as \uXXXX (\u{XXXXX} above U+FFFF) and a byte that is
+    # not valid UTF-8 (a lone surrogate included) as \xXX.
+    def escape(value)
+      value.to_s.dup.force_encoding(Encoding::UTF_8).each_char.map do |char|
+        if !char.valid_encoding?
+          char.bytes.map { |byte| format("\\x%02X", byte) }.join
+        elsif char == "\\" || char == '"'
+          "\\#{char}"
+        elsif char.match?(UNSAFE)
+          format(char.ord > 0xFFFF ? "\\u{%X}" : "\\u%04X", char.ord)
+        else
+          char
+        end
+      end.join
     end
   end
   private_constant :URLCheck
@@ -125,6 +149,23 @@ module Rakomi
     class NotFound < DiscoveryError; end
     private_constant :NotFound
 
+    # A JSON object was received but cannot be read (nested too deep, or a string with an unpaired surrogate
+    # escape): like a document that fails a check, it stops discovery.
+    class Unreadable < DiscoveryError; end
+    private_constant :Unreadable
+
+    # JSON whitespace (RFC 8259, section 2) before the first value.
+    OBJECT_START = /\A[ \t\n\r]*\{/
+
+    # The deepest nesting of arrays and objects a document may have: the default max_nesting of Ruby's JSON
+    # parser, which is also passed to it explicitly.
+    MAX_DEPTH = 100
+
+    # Inside a string: a \u escape of a high surrogate followed by one of a low surrogate (a pair), or of any
+    # surrogate (unpaired when the pair did not match first).
+    SURROGATE_PAIR = /\\u[dD][89abAB]\h\h\\u[dD][c-fC-F]\h\h/
+    SURROGATE = /\\u[dD][89a-fA-F]\h\h/
+
     MISSING_ISSUER = "issuer is required and has no default: pass the issuer of the environment whose tokens " \
                      "you accept, the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_...)"
 
@@ -134,8 +175,12 @@ module Rakomi
 
     # Checks the issuer passed in by the caller and returns it parsed. Raises Rakomi::ConfigurationError.
     def issuer_uri(issuer)
-      raise ConfigurationError, MISSING_ISSUER if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
+      raise ConfigurationError, MISSING_ISSUER if issuer.nil?
       raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
+      unless issuer.encoding.ascii_compatible? && issuer.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
+      end
+      raise ConfigurationError, MISSING_ISSUER if issuer.strip.empty?
       if issuer.match?(/[[:space:][:cntrl:]]/)
         raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
       end
@@ -162,7 +207,7 @@ module Rakomi
         deadline.check!
         begin
           configuration = fetch_json(http, deadline, uri, "#{what} at #{URLCheck.show(uri.to_s)}")
-        rescue DeadlineExceeded
+        rescue DeadlineExceeded, Unreadable
           raise
         rescue NotFound
           next
@@ -179,7 +224,17 @@ module Rakomi
       jwks = fetch_json(http, deadline, URI.parse(configuration["jwks_uri"]), "jwks")
       check_jwks(jwks)
 
-      Discovery.new(configuration: configuration.freeze, jwks: jwks.freeze)
+      Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks)).freeze
+    end
+
+    # Freezes a parsed JSON value and everything in it, so that a Discovery shared between threads (a cache of
+    # them, for one) cannot be changed through any of its parts.
+    def deep_freeze(value)
+      case value
+      when Hash then value.each { |key, member| deep_freeze(key) && deep_freeze(member) }
+      when Array then value.each { |item| deep_freeze(item) }
+      end
+      value.freeze
     end
 
     # The discovery URLs of an issuer, in the order they are tried: RFC 8414 (section 3.1) inserts the well-known
@@ -194,7 +249,11 @@ module Rakomi
       end
     end
 
-    # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document.
+    # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document. A body that
+    # is not valid UTF-8, not valid JSON or not a JSON object is a DiscoveryError (the next URL is tried). A body
+    # that starts as an object ("{" after whitespace) and, scanned before it is parsed (valid JSON or not), nests
+    # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). An object with
+    # any member name, "\u0000" included, is read like any other.
     def fetch_json(http, deadline, uri, what)
       status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
@@ -203,8 +262,18 @@ module Rakomi
         raise DiscoveryError, "#{what} exceeds #{HTTPClient::MAX_BODY_BYTES} bytes"
       end
 
+      text = body.dup.force_encoding(Encoding::UTF_8)
+      raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
+
+      if text.match?(OBJECT_START)
+        case prescan(text)
+        when :too_deep then raise Unreadable, "#{what} is nested too deep"
+        when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
+        end
+      end
+
       document = begin
-        JSON.parse(body)
+        JSON.parse(text, max_nesting: MAX_DEPTH)
       rescue JSON::ParserError, EncodingError
         raise DiscoveryError, "#{what} is not valid JSON"
       end
@@ -213,9 +282,14 @@ module Rakomi
       document
     end
 
-    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String].
+    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String]. The
+    # built-in transport already runs each request under this deadline, so it is not wrapped a second time.
     def request(http, deadline, uri, what)
-      status, body = deadline.run { http.get(uri) }
+      status, body = if http.instance_of?(HTTPClient) && http.bound_by?(deadline)
+                       http.get(uri)
+                     else
+                       deadline.run { http.get(uri) }
+                     end
       raise DiscoveryError, "the transport did not return [Integer, String]" unless status.is_a?(Integer) && body.is_a?(String)
 
       [status, body]
@@ -223,6 +297,41 @@ module Rakomi
       raise
     rescue DiscoveryError => e
       raise DiscoveryError, "#{what}: #{e.message}"
+    end
+
+    # Scans a body before it is parsed: :too_deep when its arrays and objects nest deeper than MAX_DEPTH (brackets
+    # counted outside strings), :unpaired_surrogate when a string holds a \u escape of a surrogate that is not half
+    # of a pair, otherwise nil. The rest of the body need not be valid JSON.
+    def prescan(text)
+      scanner = StringScanner.new(text)
+      depth = 0
+      until scanner.eos?
+        next if scanner.skip(/[^"\[\]{}]+/)
+
+        case scanner.getch
+        when "{", "["
+          depth += 1
+          return :too_deep if depth > MAX_DEPTH
+        when "}", "]"
+          depth -= 1
+        else
+          return :unpaired_surrogate if unpaired_surrogate_in_string?(scanner)
+        end
+      end
+      nil
+    end
+
+    # Reads one string up to its closing quote (or the end of the body).
+    def unpaired_surrogate_in_string?(scanner)
+      until scanner.eos?
+        scanner.skip(/[^"\\]+/)
+        break if scanner.skip(/"/)
+        next if scanner.skip(SURROGATE_PAIR)
+        return true if scanner.check(SURROGATE)
+
+        scanner.skip(/\\.?/m)
+      end
+      false
     end
 
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the
@@ -247,7 +356,9 @@ module Rakomi
       end
 
       configuration.each do |field, value|
-        check_url(value, field, what, loopback_issuer) if field == "jwks_uri" || field.end_with?("_endpoint")
+        next unless field == "jwks_uri" || field.end_with?("_endpoint")
+
+        check_url(value, URLCheck.escape(field), what, loopback_issuer)
       end
     end
 
@@ -257,7 +368,7 @@ module Rakomi
     end
 
     # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
-    # itself never appears in the error message.
+    # itself never appears in the error message; `field` comes escaped.
     def check_url(value, field, what, loopback_issuer)
       raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
       raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)

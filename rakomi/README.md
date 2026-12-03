@@ -1,6 +1,6 @@
 # rakomi
 
-Ruby client for [Rakomi](https://rakomi.com). Version 0.3.1 does one thing: discovery of a Rakomi issuer's
+Ruby client for [Rakomi](https://rakomi.com). Version 0.3.2 does one thing: discovery of a Rakomi issuer's
 metadata (RFC 8414 or OpenID Connect) and keys. It uses only the Ruby standard library (`net/http`, `json`).
 
 ## Install
@@ -42,8 +42,13 @@ IPv6 loopback address is refused).
 
 It raises `Rakomi::DiscoveryError` when:
 
-- neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB, or
-  the JWKS response does not;
+- neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB in
+  valid UTF-8, or the JWKS response does not;
+- a document that starts as a JSON object (`{` after any whitespace) nests arrays and objects more than 100
+  deep, or holds in a string a `\u` escape of a surrogate that is not half of a pair (`\ud800` alone); this is
+  checked before parsing, so discovery stops even when the rest is not valid JSON. A document that is not a JSON
+  object (an array, deep or holding such an escape, included) or not valid UTF-8 moves on to the next URL. A member
+  name `"\u0000"` is read like any other;
 - the document names an issuer other than exactly the one passed in (a trailing slash counts); this is
   checked first;
 - the document lacks `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` or
@@ -59,7 +64,10 @@ It raises `Rakomi::DiscoveryError` when:
 - the JWKS has no keys;
 - the time is up.
 
-Both errors are subclasses of `Rakomi::Error`.
+Both errors are subclasses of `Rakomi::Error`. Their messages never echo a URL read from a document (they name
+the field), show an issuer or request URL without user information and cut to 80 characters, and write every
+control, format (bidi included), line or paragraph separator character and every byte that is not valid UTF-8
+of a text from the document or the issuer as an escape (`\u202E`, `\xFF`).
 
 ### Your own transport
 

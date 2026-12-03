@@ -164,6 +164,15 @@ class StrategyTest < Minitest::Test
     assert_issuer_refused({ issuer: "https://api.rakomi.com/t/tn_ x" }, /issuer is not a valid URL/)
   end
 
+  def test_refuses_an_issuer_that_is_not_valid_utf8_with_the_bytes_escaped
+    error = assert_raises(OmniAuth::Rakomi::ConfigurationError) do
+      Rack::MockRequest.new(build_app(issuer: "#{ISSUER}\xFF\u202E".dup.force_encoding(Encoding::UTF_8))).get("/")
+    end
+    assert_match(/issuer is not a valid URL/, error.message)
+    assert_includes error.message, '\xFF\u202E'
+    assert_empty @discovered_issuers
+  end
+
   def test_refuses_an_http_issuer_other_than_localhost
     assert_issuer_refused({ issuer: ISSUER.sub("https:", "http:") }, /issuer must be an https URL/)
     assert_issuer_refused({ issuer: "api.rakomi.com/t/tn_x" }, /issuer must be an https URL/)
@@ -440,6 +449,110 @@ class StrategyTest < Minitest::Test
       assert_equal "discovery_failed", URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h["message"]
     end
     assert_equal 2, calls
+  end
+
+  # The JWK::Set built from the shared Discovery is frozen through and through, and an id_token still verifies
+  # against it, with a kid and without one.
+  def test_the_key_set_is_frozen_and_verifies_an_id_token
+    key = OpenSSL::PKey::RSA.generate(2048)
+    public_jwk = JSON::JWK.new(key.public_key).merge("kid" => "k1")
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      discovery = test.discovery_for(issuer)
+      Rakomi::Discoverer.deep_freeze(Rakomi::Discovery.new(configuration: discovery.configuration,
+                                                           jwks: { "keys" => [public_jwk.to_hash] }))
+    end
+    strategy = OmniAuth::Strategies::Rakomi.new(->(_env) { [404, {}, []] }, issuer: ISSUER,
+                                                                            client_options: CLIENT_OPTIONS.dup)
+    jwks = strategy.send(:config).jwks
+    assert_predicate jwks, :frozen?
+    assert(jwks.all?(&:frozen?))
+    assert(jwks.first.values.all?(&:frozen?))
+    assert_raises(FrozenError) { jwks.first[:kid] = "k2" }
+
+    claims = { iss: ISSUER, sub: "u1", aud: "client-123", exp: Time.now.to_i + 60, iat: Time.now.to_i }
+    with_kid = JSON::JWT.new(claims).tap { |jwt| jwt.kid = "k1" }.sign(key, :RS256).to_s
+    without_kid = JSON::JWT.new(claims).sign(key, :RS256).to_s
+    [with_kid, without_kid].each do |id_token|
+      assert_equal "u1", strategy.send(:decode_id_token, id_token).sub
+    end
+  end
+
+  def with_slow_discover(&outcome)
+    calls = Queue.new
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      calls << issuer
+      sleep 0.2
+      outcome.call(issuer)
+    end
+    calls
+  end
+
+  def fetch_at_once(issuers)
+    threads = issuers.map do |issuer|
+      Thread.new do
+        Thread.current.report_on_exception = false
+        OmniAuth::Rakomi::DiscoveryCache.fetch(issuer)
+      end
+    end
+    threads.map do |thread|
+      thread.value
+    rescue StandardError => e
+      e
+    end
+  end
+
+  # Requests that miss the cache for one issuer at the same time run one discovery, not one each.
+  def test_concurrent_misses_for_one_issuer_share_one_discovery
+    other = "https://id.example.com"
+    calls = with_slow_discover { |issuer| discovery_for(issuer) }
+    results = fetch_at_once([ISSUER] * 8 + [other] * 3)
+    assert_equal [ISSUER, other].sort, Array.new(calls.size) { calls.pop }.sort
+    assert_equal 1, results.first(8).uniq(&:object_id).size
+    assert_equal ISSUER, results.first.issuer
+    assert_equal 1, results.last(3).uniq(&:object_id).size
+    assert_equal other, results.last.issuer
+    assert_same results.first, OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER)
+    assert_equal 0, calls.size
+  end
+
+  def test_concurrent_misses_share_one_failed_discovery_and_do_not_keep_it
+    calls = with_slow_discover { raise Rakomi::DiscoveryError, "down" }
+    results = fetch_at_once([ISSUER] * 8)
+    assert_equal 1, calls.size
+    results.each do |result|
+      assert_kind_of Rakomi::DiscoveryError, result
+      assert_equal "down", result.message
+    end
+    assert_raises(Rakomi::DiscoveryError) { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    assert_equal 2, calls.size
+  end
+
+  # A discovering thread killed half-way leaves no result; the requests that waited for it discover again.
+  def test_a_killed_discovery_lets_the_waiting_requests_discover_again
+    started = Queue.new
+    calls = Queue.new
+    first = true
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      calls << issuer
+      if first
+        first = false
+        started << issuer
+        sleep 5
+      end
+      test.discovery_for(issuer)
+    end
+    leader = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    started.pop
+    waiter = Thread.new { OmniAuth::Rakomi::DiscoveryCache.fetch(ISSUER) }
+    sleep 0.01 until waiter.stop?
+    leader.kill.join
+    assert_equal ISSUER, waiter.value.issuer
+    assert_equal 2, calls.size
   end
 
   def test_issuer_can_be_overridden

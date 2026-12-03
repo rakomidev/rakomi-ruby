@@ -32,20 +32,26 @@ module Rakomi
       raise DeadlineExceeded, message unless left.positive?
     end
 
+    # The name of the worker threads of #run.
+    WORKER_NAME = "rakomi-deadline"
+
     # Runs the block in a worker thread and waits for it at most the time left. When the time is up the worker is
     # killed and Rakomi::DiscoveryError is raised at once, even if the worker is stuck in a call that cannot be
     # interrupted (a name lookup, a server sending its headers one byte at a time). Returns the block's value or
-    # raises what the block raised.
+    # raises what the block raised. However #run ends (the caller's thread interrupted or killed while it waits
+    # included), the worker does not outlive it.
     def run(&block)
       check!
       worker = Thread.new do
         Thread.current.report_on_exception = false
+        Thread.current.name = WORKER_NAME
         block.call
       end
       return worker.value if worker.join(left)
 
-      worker.kill
       raise DeadlineExceeded, message
+    ensure
+      worker.kill if worker&.alive?
     end
 
     private
@@ -75,6 +81,12 @@ module Rakomi
     def initialize(deadline: Deadline.new(DEFAULT_TIMEOUT), max_body_bytes: MAX_BODY_BYTES)
       @deadline = deadline
       @max_body_bytes = max_body_bytes
+    end
+
+    # True when every request of this client already runs under `deadline` (Deadline#run), so a caller holding
+    # the same deadline need not run it again.
+    def bound_by?(deadline)
+      @deadline.equal?(deadline)
     end
 
     # Returns [status, body] for an https URI, or an http URI on a loopback host.
