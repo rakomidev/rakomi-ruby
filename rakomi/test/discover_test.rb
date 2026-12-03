@@ -2,7 +2,45 @@
 
 require "minitest/autorun"
 require "json"
+require "socket"
 require "rakomi"
+
+# A plain-http server on 127.0.0.1 that hands every connection to the block, for tests of the real transport.
+class LocalServer
+  attr_reader :port, :requests
+
+  def initialize(&handler)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @requests = Queue.new
+    @thread = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        client = @server.accept
+        Thread.new(client) do |socket|
+          Thread.current.report_on_exception = false
+          head = +""
+          head << socket.readpartial(4096) until head.include?("\r\n\r\n")
+          @requests << head
+          handler.call(socket, head)
+        rescue IOError, SystemCallError
+          nil
+        ensure
+          socket.close unless socket.closed?
+        end
+      end
+    end
+  end
+
+  def url(path = "/")
+    "http://127.0.0.1:#{@port}#{path}"
+  end
+
+  def close
+    @thread.kill
+    @server.close
+  end
+end
 
 class FakeHTTP
   attr_reader :requested
@@ -553,6 +591,90 @@ class HTTPClientTest < Minitest::Test
     client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.02))
     error = assert_raises(Rakomi::DiscoveryError) { client.send(:read_body, http, response) }
     assert_match(/timed out/, error.message)
+  end
+
+  def elapsed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  # Each read gets an answer before read_timeout, so only a deadline over the whole request can stop it.
+  def test_a_server_sending_its_headers_slowly_is_cut_off_at_the_deadline
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.3))
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) { client.get(URI(server.url("/x"))) }
+      assert_match(/timed out/, error.message)
+    end
+    assert_operator took, :<, 1.0
+  ensure
+    server&.close
+  end
+
+  def test_a_server_sending_its_body_slowly_is_cut_off_at_the_deadline
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+      60.times do
+        socket.write(" ")
+        sleep 0.05
+      end
+    end
+    client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.3))
+    took = elapsed do
+      assert_raises(Rakomi::DiscoveryError) { client.get(URI(server.url("/x"))) }
+    end
+    assert_operator took, :<, 1.0
+  ensure
+    server&.close
+  end
+
+  def test_the_deadline_bounds_a_call_that_cannot_be_interrupted
+    deadline = Rakomi::Deadline.new(0.2)
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) do
+        deadline.run do
+          Thread.handle_interrupt(Object => :never) { sleep 2 }
+        end
+      end
+      assert_match(/timed out after 0.2 s/, error.message)
+    end
+    assert_operator took, :<, 1.0
+  end
+
+  def test_run_returns_the_value_or_raises_what_the_block_raised
+    deadline = Rakomi::Deadline.new(5)
+    assert_equal 42, deadline.run { 42 }
+    error = assert_raises(Rakomi::DiscoveryError) { deadline.run { raise Rakomi::DiscoveryError, "boom" } }
+    assert_equal "boom", error.message
+  end
+
+  # One deadline for the whole Rakomi.discover call: the slow first document uses it up, the second discovery
+  # URL is never tried.
+  def test_the_whole_discover_call_takes_at_most_the_timeout
+    server = LocalServer.new do |socket, _head|
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    issuer = "http://127.0.0.1:#{server.port}/t/tn_x"
+    took = elapsed do
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(issuer, timeout: 0.4) }
+      assert_match(/timed out after 0.4 s/, error.message)
+    end
+    assert_operator took, :<, 1.2
+    assert_equal 1, server.requests.size
+    assert_match %r{\AGET /\.well-known/oauth-authorization-server/t/tn_x }, server.requests.pop
+  ensure
+    server&.close
   end
 
   private

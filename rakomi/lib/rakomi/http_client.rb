@@ -5,8 +5,9 @@ require "openssl"
 require "uri"
 
 module Rakomi
-  # The time left for one discovery call. Every request and every read waits at most the time left; once it is
-  # used up, discovery stops with Rakomi::DiscoveryError.
+  # The time left for one discovery call. Every request runs under #run, which bounds the whole request (name
+  # lookup, connect, TLS handshake, headers and body) by the time left; once it is used up, discovery stops with
+  # Rakomi::DiscoveryError.
   class Deadline
     def initialize(seconds)
       unless seconds.is_a?(Numeric) && seconds.positive?
@@ -27,13 +28,35 @@ module Rakomi
     end
 
     def check!
-      raise DeadlineExceeded, "discovery timed out after #{@seconds} s" unless left.positive?
+      raise DeadlineExceeded, message unless left.positive?
+    end
+
+    # Runs the block in a worker thread and waits for it at most the time left. When the time is up the worker is
+    # killed and Rakomi::DiscoveryError is raised at once, even if the worker is stuck in a call that cannot be
+    # interrupted (a name lookup, a server sending its headers one byte at a time). Returns the block's value or
+    # raises what the block raised.
+    def run(&block)
+      check!
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        block.call
+      end
+      return worker.value if worker.join(left)
+
+      worker.kill
+      raise DeadlineExceeded, message
+    end
+
+    private
+
+    def message
+      "discovery timed out after #{@seconds} s"
     end
   end
 
-  # Minimal HTTPS GET client on Net::HTTP: certificate verification on, no redirects followed, every wait bounded
-  # by the discovery deadline and a cap on the response size, enforced while the body is read. Plain http only for
-  # a loopback host.
+  # Minimal HTTPS GET client on Net::HTTP: certificate verification on, no redirects followed, the whole request
+  # bounded by the discovery deadline (Deadline#run) and a cap on the response size, enforced while the body is
+  # read. Plain http only for a loopback host.
   class HTTPClient
     DEFAULT_TIMEOUT = 10
     MAX_BODY_BYTES = 1_048_576
@@ -57,7 +80,12 @@ module Rakomi
     def get(uri)
       raise DiscoveryError, "refusing a non-https URL" unless self.class.permitted?(uri)
 
-      @deadline.check!
+      @deadline.run { fetch(uri) }
+    end
+
+    private
+
+    def fetch(uri)
       Net::HTTP.start(uri.hostname, uri.port, **connection_options(uri)) do |http|
         request = Net::HTTP::Get.new(uri)
         request["Accept"] = "application/json"
@@ -72,8 +100,6 @@ module Rakomi
     rescue OpenSSL::SSL::SSLError, SystemCallError, SocketError, IOError, EOFError => e
       raise DiscoveryError, "request failed: #{e.class}"
     end
-
-    private
 
     def connection_options(uri)
       left = @deadline.left
