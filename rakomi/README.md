@@ -42,8 +42,10 @@ IPv6 loopback address is refused).
 
 It raises `Rakomi::DiscoveryError` when:
 
-- neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB, or
-  the JWKS response does not;
+- neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB in
+  valid UTF-8, or the JWKS response does not;
+- a document whose root is a JSON object is nested too deep for the JSON parser (discovery stops; a document
+  that is not a JSON object moves on to the next URL). A member name `"\u0000"` is read like any other;
 - the document names an issuer other than exactly the one passed in (a trailing slash counts); this is
   checked first;
 - the document lacks `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` or

@@ -148,6 +148,14 @@ module Rakomi
     class NotFound < DiscoveryError; end
     private_constant :NotFound
 
+    # A JSON object was received but cannot be read (nested too deep for the parser): like a document that fails
+    # a check, it stops discovery.
+    class Unreadable < DiscoveryError; end
+    private_constant :Unreadable
+
+    # JSON whitespace (RFC 8259, section 2) before the first value.
+    OBJECT_START = /\A[ \t\n\r]*\{/
+
     MISSING_ISSUER = "issuer is required and has no default: pass the issuer of the environment whose tokens " \
                      "you accept, the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_...)"
 
@@ -189,7 +197,7 @@ module Rakomi
         deadline.check!
         begin
           configuration = fetch_json(http, deadline, uri, "#{what} at #{URLCheck.show(uri.to_s)}")
-        rescue DeadlineExceeded
+        rescue DeadlineExceeded, Unreadable
           raise
         rescue NotFound
           next
@@ -221,7 +229,10 @@ module Rakomi
       end
     end
 
-    # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document.
+    # Fetches a JSON object of at most 1 MiB. Failures name `what`, never a URL read from a document. A body that
+    # is not valid UTF-8 or not valid JSON is a DiscoveryError (the next URL is tried); a JSON object the parser
+    # refuses for its nesting depth is Unreadable (discovery stops). An object with any member name, "\u0000"
+    # included, is read like any other.
     def fetch_json(http, deadline, uri, what)
       status, body = request(http, deadline, uri, what)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
@@ -230,8 +241,15 @@ module Rakomi
         raise DiscoveryError, "#{what} exceeds #{HTTPClient::MAX_BODY_BYTES} bytes"
       end
 
+      text = body.dup.force_encoding(Encoding::UTF_8)
+      raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
+
       document = begin
-        JSON.parse(body)
+        JSON.parse(text)
+      rescue JSON::NestingError
+        raise Unreadable, "#{what} is nested too deep" if text.match?(OBJECT_START)
+
+        raise DiscoveryError, "#{what} is not valid JSON"
       rescue JSON::ParserError, EncodingError
         raise DiscoveryError, "#{what} is not valid JSON"
       end

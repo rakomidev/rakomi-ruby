@@ -345,6 +345,61 @@ class DiscoverTest < Minitest::Test
     assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
   end
 
+  def nested_object(depth)
+    %({"issuer":#{JSON.generate(ISSUER)},"a":#{"[" * depth}#{"]" * depth}})
+  end
+
+  # The root is a JSON object, so the document was received; the parser refusing it for its depth stops
+  # discovery as any failed check does.
+  def test_an_object_nested_too_deep_stops_discovery
+    [nested_object(200), " \r\n\t#{nested_object(200)}", nested_object(100_000),
+     %({"a":#{"[" * 200}#{"]" * 199}})].each do |body|
+      assert_stops_at_authorization_server(body, /oauth-authorization-server at .* is nested too deep/)
+    end
+  end
+
+  def test_an_openid_configuration_nested_too_deep_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, nested_object(200)], JWKS_URL => [200, JSON.generate(jwks)])
+    assert_refused(/openid-configuration at .* is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_a_jwks_nested_too_deep_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, nested_object(200)])
+    assert_refused(/jwks is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
+  end
+
+  def test_malformed_json_starting_as_an_object_moves_on
+    ["{", %({"issuer": ), "{]", %({"issuer":#{JSON.generate(ISSUER)}}x)].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+  end
+
+  def test_an_object_with_a_nul_member_name_is_read
+    fake = as_fake(as_metadata("\u0000" => 1, "a\u0000b" => "x"))
+    discovery = Rakomi.discover(ISSUER, http: fake)
+    assert_equal 1, discovery.configuration["\u0000"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+
+    assert_stops_at_authorization_server(as_metadata("issuer" => "https://evil.example.com", "\u0000" => 1),
+                                         /oauth-authorization-server names issuer "https:\/\/evil\.example\.com"/)
+    assert_stops_at_authorization_server(as_metadata("a\u0000_endpoint" => 1),
+                                         /a\\u0000_endpoint must be a string/)
+  end
+
+  def test_a_document_that_is_not_valid_utf8_moves_on
+    [+"{\"issuer\":\"\xFF\"}", +"{\"issuer\":\"\xED\xA0\x80\"}", (+"{\"x\":\"\xC3\"}").b].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body.inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body.inspect
+    end
+    fake = FakeHTTP.new(AS_URL => [200, +"{\"\xFF\":1}"], CONFIG_URL => [200, +"\xFE{}"])
+    assert_refused(/openid-configuration at .* is not valid UTF-8/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
   def test_an_empty_object_stops_discovery
     assert_stops_at_authorization_server({}, /oauth-authorization-server lacks issuer/)
   end
