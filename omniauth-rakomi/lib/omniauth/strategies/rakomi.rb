@@ -28,7 +28,7 @@ module OmniAuth
       # Rakomi.discover: an https URL with a host and no user information, query or fragment; http only for
       # localhost, 127.0.0.1 or [::1].
       def check!(issuer)
-        if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
+        if issuer.nil? || (issuer.is_a?(String) && issuer.valid_encoding? && issuer.strip.empty?)
           raise ConfigurationError.new(MISSING, :missing_issuer)
         end
 
@@ -40,29 +40,42 @@ module OmniAuth
 
     # Rakomi.discover results by issuer, each kept for TTL seconds, so that a sign-in does not fetch the metadata
     # and the keys on every request. A failed discovery is not kept. At most MAX_ENTRIES issuers are kept; the
-    # oldest goes first.
+    # oldest goes first. Requests that miss the cache for the same issuer at the same time share one discovery:
+    # the first runs it, the others wait for its result or its error.
     module DiscoveryCache
       TTL = 300
       MAX_ENTRIES = 32
 
+      # One discovery in progress, shared by every request waiting for it.
+      Flight = Struct.new(:done, :discovery, :error)
+      private_constant :Flight
+
       @entries = {}
+      @flights = {}
       @mutex = Mutex.new
+      @landed = ConditionVariable.new
 
       class << self
-        # The discovery of the issuer: the kept one while it is younger than TTL, otherwise a new Rakomi.discover.
+        # The discovery of the issuer: the kept one while it is younger than TTL, otherwise a new Rakomi.discover,
+        # run once for all requests that ask at the same time.
         def fetch(issuer)
-          @mutex.synchronize do
-            discovery, expires_at = @entries[issuer]
-            return discovery if discovery && expires_at > now
-          end
+          loop do
+            flight, leader = @mutex.synchronize do
+              discovery, expires_at = @entries[issuer]
+              return discovery if discovery && expires_at > now
 
-          discovery = ::Rakomi.discover(issuer)
-          @mutex.synchronize do
-            @entries.delete(issuer)
-            @entries.shift while @entries.size >= MAX_ENTRIES
-            @entries[issuer] = [discovery, now + TTL]
+              if (running = @flights[issuer])
+                [running, false]
+              else
+                [@flights[issuer] = Flight.new(false), true]
+              end
+            end
+            return discover(issuer, flight) if leader
+
+            discovery = wait_for(flight)
+            return discovery if discovery
+            # The discovering thread ended without a result or a Rakomi error (it was killed): try again.
           end
-          discovery
         end
 
         def clear
@@ -71,6 +84,36 @@ module OmniAuth
 
         def now
           Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
+        private
+
+        def discover(issuer, flight)
+          discovery = ::Rakomi.discover(issuer)
+          @mutex.synchronize do
+            @entries.delete(issuer)
+            @entries.shift while @entries.size >= MAX_ENTRIES
+            @entries[issuer] = [discovery, now + TTL]
+            flight.discovery = discovery
+          end
+          discovery
+        rescue ::Rakomi::Error => e
+          flight.error = e
+          raise
+        ensure
+          @mutex.synchronize do
+            flight.done = true
+            @flights.delete(issuer) if @flights[issuer].equal?(flight)
+            @landed.broadcast
+          end
+        end
+
+        # The discovery the flight brought, or nil when it ended without one; raises a copy of its Rakomi error.
+        def wait_for(flight)
+          @mutex.synchronize { @landed.wait(@mutex) until flight.done }
+          raise flight.error.class, flight.error.message if flight.error
+
+          flight.discovery
         end
       end
     end
@@ -85,8 +128,17 @@ module OmniAuth
         define_method(name) { @discovery.public_send(name) }
       end
 
+      # The keys as a JSON::JWK::Set, frozen through and through like the Discovery they come from.
       def jwks
-        @jwks ||= JSON::JWK::Set.new(@discovery.keys)
+        @jwks ||= DiscoveredConfig.deep_freeze(JSON::JWK::Set.new(@discovery.keys))
+      end
+
+      def self.deep_freeze(value)
+        case value
+        when Hash then value.each { |key, member| deep_freeze(key) && deep_freeze(member) }
+        when Array then value.each { |item| deep_freeze(item) }
+        end
+        value.freeze
       end
     end
   end

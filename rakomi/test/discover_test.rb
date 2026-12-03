@@ -345,6 +345,121 @@ class DiscoverTest < Minitest::Test
     assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
   end
 
+  def nested_object(depth)
+    %({"issuer":#{JSON.generate(ISSUER)},"a":#{"[" * depth}#{"]" * depth}})
+  end
+
+  # The root is a JSON object, so the document was received; the parser refusing it for its depth stops
+  # discovery as any failed check does.
+  def test_an_object_nested_too_deep_stops_discovery
+    [nested_object(200), " \r\n\t#{nested_object(200)}", nested_object(100_000),
+     %({"a":#{"[" * 200}#{"]" * 199}})].each do |body|
+      assert_stops_at_authorization_server(body, /oauth-authorization-server at .* is nested too deep/)
+    end
+  end
+
+  # The depth limit is 100 (JSON's max_nesting): the object itself and 99 arrays in it are read, one more stops.
+  # Brackets inside strings do not count, and the scan runs before parsing, so a malformed rest still stops.
+  def test_the_depth_limit_is_100_counted_outside_strings
+    at_limit = JSON.generate(as_metadata).sub(/\}\z/) { %(,"a":#{"[" * 99}#{"]" * 99},"s":"#{"[{" * 300}"}) }
+    fake = as_fake(at_limit)
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+
+    assert_stops_at_authorization_server(at_limit.sub('"a":[', '"a":[['), /nested too deep/)
+    assert_stops_at_authorization_server(%({"a":#{"{\"b\":" * 100}), /nested too deep/)
+  end
+
+  def test_a_deep_object_that_is_not_valid_utf8_moves_on
+    body = +"{\"x\":\"\xFF\",\"a\":#{"[" * 200}"
+    fake = as_fake(body)
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+    assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested
+  end
+
+  def test_an_object_with_an_unpaired_surrogate_escape_stops_discovery
+    [%({"a":"\\ud800"}), %({"a":"\\uDBFF"}), %({"a":"\\udc00"}), %({"\\ud800":1}), %({"a":"x\\ud800y"}),
+     %({"a":"\\ud800\\u0041"}), %({"a":"\\udc00\\ud800"}), %({"a":"\\ud800\\ud800"}), %({"a":"\\ud800),
+     %( \n{"a":"\\ud800x"), %({"a":"\\\\\\ud800"}), %({"issuer":#{JSON.generate(ISSUER)},"a":["\\ud800"]})].each do |body|
+      assert_stops_at_authorization_server(body, /oauth-authorization-server at .* holds an unpaired surrogate escape/)
+    end
+  end
+
+  def test_paired_surrogates_and_an_escaped_backslash_u_are_read
+    body = JSON.generate(as_metadata).sub(/\}\z/) { %(,"emoji":"\\ud83d\\ude00","\\uDBFF\\uDFFF":1,"text":"\\\\ud800"}) }
+    fake = as_fake(body)
+    discovery = Rakomi.discover(ISSUER, http: fake)
+    assert_equal "\u{1F600}", discovery.configuration["emoji"]
+    assert_equal "\\ud800", discovery.configuration["text"]
+    assert_equal 1, discovery.configuration["\u{10FFFF}"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+  end
+
+  def test_an_array_with_an_unpaired_surrogate_escape_moves_on
+    ['["\\ud800"]', ' [{"a":"\\udc00"}]', '"\\ud800"'].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+  end
+
+  def test_a_jwks_with_an_unpaired_surrogate_escape_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, '{"keys":"\\ud800"}'])
+    assert_refused(/jwks holds an unpaired surrogate escape/) { Rakomi.discover(ISSUER, http: fake) }
+  end
+
+  # A lone surrogate that reaches a message as UTF-8 bytes (it cannot come from a document any more) is escaped
+  # byte by byte.
+  def test_escaping_covers_a_lone_surrogate
+    lone = (+"\xED\xA0\x80").force_encoding(Encoding::UTF_8)
+    refute_predicate lone, :valid_encoding?
+    error = assert_raises(Rakomi::ConfigurationError) { Rakomi.discover("#{ISSUER}#{lone}", http: http) }
+    assert_includes error.message, '\xED\xA0\x80'
+    assert_predicate error.message, :valid_encoding?
+  end
+
+  def test_an_openid_configuration_nested_too_deep_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, nested_object(200)], JWKS_URL => [200, JSON.generate(jwks)])
+    assert_refused(/openid-configuration at .* is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_a_jwks_nested_too_deep_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, nested_object(200)])
+    assert_refused(/jwks is nested too deep/) { Rakomi.discover(ISSUER, http: fake) }
+  end
+
+  def test_malformed_json_starting_as_an_object_moves_on
+    ["{", %({"issuer": ), "{]", %({"issuer":#{JSON.generate(ISSUER)}}x)].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+  end
+
+  def test_an_object_with_a_nul_member_name_is_read
+    fake = as_fake(as_metadata("\u0000" => 1, "a\u0000b" => "x"))
+    discovery = Rakomi.discover(ISSUER, http: fake)
+    assert_equal 1, discovery.configuration["\u0000"]
+    assert_equal [AS_URL, JWKS_URL], fake.requested
+
+    assert_stops_at_authorization_server(as_metadata("issuer" => "https://evil.example.com", "\u0000" => 1),
+                                         /oauth-authorization-server names issuer "https:\/\/evil\.example\.com"/)
+    assert_stops_at_authorization_server(as_metadata("a\u0000_endpoint" => 1),
+                                         /a\\u0000_endpoint must be a string/)
+  end
+
+  def test_a_document_that_is_not_valid_utf8_moves_on
+    [+"{\"issuer\":\"\xFF\"}", +"{\"issuer\":\"\xED\xA0\x80\"}", (+"{\"x\":\"\xC3\"}").b].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body.inspect
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body.inspect
+    end
+    fake = FakeHTTP.new(AS_URL => [200, +"{\"\xFF\":1}"], CONFIG_URL => [200, +"\xFE{}"])
+    assert_refused(/openid-configuration at .* is not valid UTF-8/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
   def test_an_empty_object_stops_discovery
     assert_stops_at_authorization_server({}, /oauth-authorization-server lacks issuer/)
   end
@@ -417,6 +532,66 @@ class DiscoverTest < Minitest::Test
     assert_match(/names issuer "https:\/\/evil\.example\.com\/x+…", expected/, error.message)
     refute_match(/secret/, error.message)
     assert_operator error.message.length, :<, 300
+  end
+
+  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls) and line or paragraph separators
+  # from the document or the issuer are written as escapes, never as they are.
+  UNSAFE_CHARACTERS = { "\u007F" => '\u007F', "\u0085" => '\u0085', "\u009B" => '\u009B', "\u202E" => '\u202E',
+                        "\u2028" => '\u2028', "\u2029" => '\u2029', "\u0000" => '\u0000', "\e" => '\u001B',
+                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}' }.freeze
+
+  def assert_escaped(message, raw, escaped)
+    refute_includes message, raw, escaped
+    assert_includes message, escaped
+  end
+
+  def test_escapes_unsafe_characters_of_a_document_issuer
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = as_fake(as_metadata("issuer" => "https://evil.example.com/a#{raw}b"))
+      error = assert_raises(Rakomi::DiscoveryError, escaped) { Rakomi.discover(ISSUER, http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_includes error.message, %("https://evil.example.com/a#{escaped}b")
+      assert_equal [AS_URL], fake.requested
+    end
+  end
+
+  def test_escapes_unsafe_characters_of_a_document_field_name
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = as_fake(as_metadata("a#{raw}_endpoint" => 1))
+      error = assert_raises(Rakomi::DiscoveryError, escaped) { Rakomi.discover(ISSUER, http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_match(/a#{Regexp.escape(escaped)}_endpoint must be a string/, error.message)
+    end
+  end
+
+  def test_escapes_unsafe_characters_of_the_issuer_passed_in
+    UNSAFE_CHARACTERS.each do |raw, escaped|
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, escaped) { Rakomi.discover("#{ISSUER}#{raw}x", http: fake) }
+      assert_escaped error.message, raw, escaped
+      assert_empty fake.requested
+    end
+  end
+
+  def test_escapes_an_issuer_that_is_not_valid_utf8
+    ["#{ISSUER}\xFF".dup.force_encoding(Encoding::UTF_8), "#{ISSUER}\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8),
+     "#{ISSUER}\xFF".b, ISSUER.encode(Encoding::UTF_16LE)].each do |issuer|
+      fake = http
+      error = assert_raises(Rakomi::ConfigurationError, issuer.inspect) { Rakomi.discover(issuer, http: fake) }
+      assert_match(/issuer is not a valid URL/, error.message)
+      assert_predicate error.message, :valid_encoding?
+      assert_empty fake.requested
+    end
+    error = assert_raises(Rakomi::ConfigurationError) do
+      Rakomi.discover("#{ISSUER}\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8), http: http)
+    end
+    assert_includes error.message, '\xED\xA0\x80'
+  end
+
+  def test_a_quote_or_backslash_cannot_end_the_quoted_issuer
+    fake = as_fake(as_metadata("issuer" => %(https://evil.example.com/"\\x)))
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: fake) }
+    assert_includes error.message, %("https://evil.example.com/\\"\\\\x")
   end
 
   def test_a_redirect_is_not_followed
@@ -540,9 +715,23 @@ class DiscoverTest < Minitest::Test
   end
 
   def test_results_are_frozen
-    discovery = Rakomi.discover(ISSUER, http: http)
+    discovery = Rakomi.discover(ISSUER, http: http(configuration("extra" => { "list" => [{ "x" => "y" }] })))
+    assert_predicate discovery, :frozen?
     assert_predicate discovery.configuration, :frozen?
     assert_predicate discovery.jwks, :frozen?
+  end
+
+  # A Discovery is shared (omniauth-rakomi keeps one per issuer for every request): none of its parts can change.
+  def test_results_are_frozen_through_and_through
+    discovery = Rakomi.discover(ISSUER, http: http(configuration("extra" => { "list" => [{ "x" => "y" }] })))
+    assert_raises(FrozenError) { discovery.jwks = {} }
+    assert_raises(FrozenError) { discovery.keys << {} }
+    assert_raises(FrozenError) { discovery.keys.first["kid"] = "k2" }
+    assert_raises(FrozenError) { discovery.keys.first["kid"] << "x" }
+    assert_raises(FrozenError) { discovery.configuration["response_types_supported"] << "token" }
+    assert_raises(FrozenError) { discovery.issuer << "x" }
+    assert_raises(FrozenError) { discovery.configuration["extra"]["list"].first["x"] << "z" }
+    assert_equal "k1", discovery.keys.first["kid"]
   end
 end
 
@@ -710,6 +899,96 @@ class HTTPClientTest < Minitest::Test
       assert_match(/timed out after 0.2 s/, error.message)
     end
     assert_operator took, :<, 1.0
+  end
+
+  def live_workers
+    Thread.list.select { |thread| thread.alive? && thread.name == Rakomi::Deadline::WORKER_NAME }
+  end
+
+  # A killed worker ends as soon as its blocking call is interrupted; give it a moment, then none may be left.
+  def assert_no_worker_survives(threads)
+    gone_by = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
+    sleep 0.01 while threads.any?(&:alive?) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < gone_by
+    assert_empty threads.select(&:alive?)
+  end
+
+  # A run inside a run (a caller's transport that bounds itself by its own deadline): when the outer deadline
+  # wins, the inner worker, the one holding the socket, is killed too.
+  def test_no_worker_survives_when_an_outer_deadline_wins
+    outer = Rakomi::Deadline.new(0.2)
+    inner = Rakomi::Deadline.new(5)
+    workers = Queue.new
+    error = assert_raises(Rakomi::DiscoveryError) do
+      outer.run do
+        workers << Thread.current
+        inner.run do
+          workers << Thread.current
+          sleep 5
+        end
+      end
+    end
+    assert_match(/timed out after 0.2 s/, error.message)
+    assert_equal 2, workers.size
+    assert_no_worker_survives(Array.new(workers.size) { workers.pop })
+  end
+
+  def test_no_worker_survives_when_the_caller_is_interrupted
+    workers = Queue.new
+    caller_error = Class.new(StandardError)
+    caller = Thread.new do
+      Thread.current.report_on_exception = false
+      Rakomi::Deadline.new(5).run do
+        workers << Thread.current
+        sleep 5
+      end
+    end
+    worker = workers.pop
+    sleep 0.01 until caller.stop?
+    caller.raise(caller_error, "interrupted")
+    assert_raises(caller_error) { caller.join }
+    assert_no_worker_survives([worker])
+
+    caller = Thread.new { Rakomi::Deadline.new(5).run { workers << Thread.current && sleep(5) } }
+    worker = workers.pop
+    caller.kill.join
+    assert_no_worker_survives([worker])
+  end
+
+  # The built-in transport runs each request under the deadline once: one worker per request, none left after
+  # the deadline ends discovery.
+  def test_the_built_in_transport_runs_each_request_in_one_worker
+    before = live_workers
+    workers_per_request = Queue.new
+    server = LocalServer.new do |socket, _head|
+      workers_per_request << (live_workers - before).size
+      socket.write("HTTP/1.1 200 OK\r\nX-Slow: ")
+      60.times do
+        socket.write("a")
+        sleep 0.05
+      end
+    end
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover("http://127.0.0.1:#{server.port}", timeout: 0.3) }
+    assert_match(/timed out after 0.3 s/, error.message)
+    assert_equal [1], Array.new(workers_per_request.size) { workers_per_request.pop }
+    assert_no_worker_survives(live_workers - before)
+  ensure
+    server&.close
+  end
+
+  def test_a_callers_transport_runs_in_one_worker_that_does_not_survive
+    before = live_workers
+    seen = Queue.new
+    transport = Object.new
+    transport.define_singleton_method(:get) do |_uri|
+      seen << Thread.current
+      sleep 5
+    end
+    assert_raises(Rakomi::DiscoveryError) do
+      Rakomi.discover("https://api.rakomi.com/t/tn_x", timeout: 0.2, http: transport)
+    end
+    assert_equal 1, seen.size
+    assert_equal Rakomi::Deadline::WORKER_NAME, seen.pop.name
+    assert_no_worker_survives(live_workers - before)
   end
 
   def test_run_returns_the_value_or_raises_what_the_block_raised
