@@ -22,6 +22,14 @@ module Rakomi
       configuration["userinfo_endpoint"]
     end
 
+    def end_session_endpoint
+      configuration["end_session_endpoint"]
+    end
+
+    def revocation_endpoint
+      configuration["revocation_endpoint"]
+    end
+
     def jwks_uri
       configuration.fetch("jwks_uri")
     end
@@ -30,6 +38,54 @@ module Rakomi
       jwks.fetch("keys")
     end
   end
+
+  # Checks a URL as written, so that every Rakomi SDK reads it the same way: an absolute http or https URL whose
+  # authority is not empty and carries no user information.
+  module URLCheck
+    LOOPBACK_HOSTS = HTTPClient::LOOPBACK_HOSTS
+    SHOWN_LENGTH = 80
+
+    module_function
+
+    # Returns [scheme, host] (both lower case) for an acceptable http or https URL, or nil.
+    def parse(value)
+      return nil unless value.is_a?(String) && !value.empty?
+      return nil if value.match?(/[[:space:][:cntrl:]]/)
+
+      match = value.match(%r{\A(https?)://([^/?#]*)}i)
+      return nil unless match
+
+      authority = match[2]
+      return nil if authority.empty? || authority.include?("@") || authority.include?("\\")
+
+      host = authority.sub(/:\d+\z/, "")
+      return nil if host.empty?
+      return nil unless URI.parse(value).is_a?(URI::HTTP)
+
+      [match[1].downcase, host.downcase]
+    rescue URI::InvalidURIError
+      nil
+    end
+
+    def userinfo?(value)
+      match = value.match(%r{\A[^:/?#]*://([^/?#]*)})
+      match ? match[1].include?("@") : false
+    end
+
+    def loopback?(host)
+      LOOPBACK_HOSTS.include?(host)
+    end
+
+    # The value as it may appear in an error message: no user information, at most 80 characters, quoted.
+    def show(value)
+      return "a #{value.class}" unless value.is_a?(String)
+
+      text = value.sub(%r{\A([^:/?#]*://)[^/?#]*@}, '\1')
+      text = "#{text[0, SHOWN_LENGTH]}…" if text.length > SHOWN_LENGTH
+      text.inspect
+    end
+  end
+  private_constant :URLCheck
 
   # Fetches and checks the metadata of an issuer: OAuth 2.0 Authorization Server Metadata (RFC 8414) first,
   # then OpenID Connect Discovery 1.0.
@@ -52,23 +108,27 @@ module Rakomi
       id_token_signing_alg_values_supported
     ]).freeze
 
+    # Fields that, when present, must be arrays of strings.
+    STRING_ARRAY_FIELDS = %w[
+      response_types_supported
+      subject_types_supported
+      id_token_signing_alg_values_supported
+      scopes_supported
+      grant_types_supported
+      response_modes_supported
+      token_endpoint_auth_methods_supported
+      code_challenge_methods_supported
+      claims_supported
+    ].freeze
+
     # The document does not exist (HTTP 404): the next discovery URL is tried.
     class NotFound < DiscoveryError; end
     private_constant :NotFound
 
-    URL_FIELDS = %w[
-      authorization_endpoint
-      token_endpoint
-      userinfo_endpoint
-      jwks_uri
-      registration_endpoint
-      end_session_endpoint
-      revocation_endpoint
-      introspection_endpoint
-    ].freeze
-
     MISSING_ISSUER = "issuer is required and has no default: pass the issuer of the environment whose tokens " \
                      "you accept, the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_...)"
+
+    NOT_HTTPS = "must be an https URL (http only for localhost, 127.0.0.1 or [::1])"
 
     module_function
 
@@ -76,43 +136,47 @@ module Rakomi
     def issuer_uri(issuer)
       raise ConfigurationError, MISSING_ISSUER if issuer.nil? || (issuer.is_a?(String) && issuer.strip.empty?)
       raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
-
-      uri = begin
-        URI.parse(issuer)
-      rescue URI::InvalidURIError
-        raise ConfigurationError, "issuer is not a valid URL: #{issuer.inspect}"
+      if issuer.match?(/[[:space:][:cntrl:]]/)
+        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
       end
-      unless HTTPClient.permitted?(uri)
-        raise ConfigurationError,
-              "issuer must be an https URL (http only for localhost, 127.0.0.1 or [::1]): #{issuer.inspect}"
-      end
-      raise ConfigurationError, "issuer must not carry user information" if uri.userinfo
-      raise ConfigurationError, "issuer must not carry a query or fragment" if uri.query || uri.fragment
+      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(issuer)
+      raise ConfigurationError, "issuer must not carry a query or fragment" if issuer.match?(/[?#]/)
 
-      uri
+      scheme, host = URLCheck.parse(issuer)
+      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}" unless scheme
+      if scheme == "http" && !URLCheck.loopback?(host)
+        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(issuer)}"
+      end
+
+      URI.parse(issuer)
     end
 
-    # Reads the metadata from the first discovery URL that can be fetched and read; a document that is read
-    # must pass the checks, or discovery stops without trying the next URL.
-    def call(issuer, issuer_uri, http:)
+    # Reads the metadata from the first discovery URL that answers HTTP 200 with a JSON object; that document
+    # must pass every check, or discovery stops without trying the next URL. Running out of time stops discovery.
+    def call(issuer, issuer_uri, http:, deadline:)
+      loopback_issuer = URLCheck.loopback?(URLCheck.parse(issuer)[1])
       configuration = nil
       last_error = nil
       discovery_uris(issuer_uri).zip(%w[oauth-authorization-server openid-configuration],
                                      [REQUIRED_AUTHORIZATION_SERVER_FIELDS, REQUIRED_FIELDS]) do |uri, what, required|
+        deadline.check!
         begin
-          configuration = fetch_json(http, uri, what)
+          configuration = fetch_json(http, uri, "#{what} at #{URLCheck.show(uri.to_s)}")
+        rescue DeadlineExceeded
+          raise
         rescue NotFound
           next
         rescue DiscoveryError => e
           last_error = e
           next
         end
-        check_configuration(configuration, issuer, required, what)
+        check_configuration(configuration, issuer, required, what, loopback_issuer)
         break
       end
-      raise last_error || DiscoveryError.new("no discovery document found for #{issuer}") unless configuration
+      raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
-      jwks = fetch_json(http, parse_https(configuration["jwks_uri"], "jwks_uri"), "jwks")
+      deadline.check!
+      jwks = fetch_json(http, URI.parse(configuration["jwks_uri"]), "jwks")
       check_jwks(jwks)
 
       Discovery.new(configuration: configuration.freeze, jwks: jwks.freeze)
@@ -130,46 +194,72 @@ module Rakomi
       end
     end
 
-    def parse_https(value, name)
-      raise DiscoveryError, "#{name} must be a string" unless value.is_a?(String)
-
-      uri = URI.parse(value)
-      unless HTTPClient.permitted?(uri)
-        raise DiscoveryError, "#{name} must be an https URL (http only for localhost, 127.0.0.1 or [::1]): " \
-                              "#{value.inspect}"
-      end
-      raise DiscoveryError, "#{name} must not carry user information" if uri.userinfo
-
-      uri
-    rescue URI::InvalidURIError
-      raise DiscoveryError, "#{name} is not a valid URL: #{value.inspect}"
-    end
-
+    # Fetches a JSON object. Failures name `what`, never a URL read from a document.
     def fetch_json(http, uri, what)
-      status, body = http.get(uri)
-      raise NotFound, "#{what} at #{uri} answered HTTP 404" if status == 404
-      raise DiscoveryError, "#{what} at #{uri} answered HTTP #{status}" unless status == 200
+      status, body = request(http, uri, what)
+      raise NotFound, "#{what} answered HTTP 404" if status == 404
+      raise DiscoveryError, "#{what} answered HTTP #{status}" unless status == 200
 
-      document = JSON.parse(body)
-      raise DiscoveryError, "#{what} at #{uri} is not a JSON object" unless document.is_a?(Hash)
+      document = begin
+        JSON.parse(body)
+      rescue JSON::ParserError, EncodingError
+        raise DiscoveryError, "#{what} is not valid JSON"
+      end
+      raise DiscoveryError, "#{what} is not a JSON object" unless document.is_a?(Hash)
 
       document
-    rescue JSON::ParserError
-      raise DiscoveryError, "#{what} at #{uri} is not valid JSON"
     end
 
-    def check_configuration(configuration, issuer, required = REQUIRED_FIELDS, what = "openid-configuration")
-      missing = required.reject { |field| configuration.key?(field) }
+    def request(http, uri, what)
+      http.get(uri)
+    rescue DeadlineExceeded
+      raise
+    rescue DiscoveryError => e
+      raise DiscoveryError, "#{what}: #{e.message}"
+    end
+
+    # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the
+    # fields this client knows. Any failure stops discovery.
+    def check_configuration(configuration, issuer, required, what, loopback_issuer)
+      raise DiscoveryError, "#{what} lacks issuer" unless configuration.key?("issuer")
+
+      named = configuration["issuer"]
+      raise DiscoveryError, "#{what} issuer must be a string" unless named.is_a?(String)
+      unless named == issuer
+        raise DiscoveryError, "#{what} names issuer #{URLCheck.show(named)}, expected #{URLCheck.show(issuer)}"
+      end
+
+      missing = required.reject { |field| present?(configuration, field) }
       raise DiscoveryError, "#{what} lacks #{missing.join(", ")}" unless missing.empty?
 
-      unless configuration["issuer"] == issuer
-        raise DiscoveryError,
-              "#{what} names issuer #{configuration["issuer"].inspect}, expected #{issuer.inspect}"
+      STRING_ARRAY_FIELDS.each do |field|
+        next unless configuration.key?(field)
+
+        value = configuration[field]
+        raise DiscoveryError, "#{what} #{field} must be an array of strings" unless value.is_a?(Array) && value.all?(String)
       end
 
-      URL_FIELDS.each do |field|
-        parse_https(configuration[field], field) if configuration.key?(field)
+      configuration.each do |field, value|
+        check_url(value, field, what, loopback_issuer) if field == "jwks_uri" || field.end_with?("_endpoint")
       end
+    end
+
+    def present?(configuration, field)
+      value = configuration[field]
+      configuration.key?(field) && value != "" && value != []
+    end
+
+    # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
+    # itself never appears in the error message.
+    def check_url(value, field, what, loopback_issuer)
+      raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
+      raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)
+
+      scheme, host = URLCheck.parse(value)
+      raise DiscoveryError, "#{what} #{field} is not a valid URL" unless scheme
+      return if scheme == "https" || (loopback_issuer && URLCheck.loopback?(host))
+
+      raise DiscoveryError, "#{what} #{field} #{NOT_HTTPS}, and http only when the issuer is on one"
     end
 
     def check_jwks(jwks)

@@ -270,6 +270,173 @@ class DiscoverTest < Minitest::Test
     assert_refused(/no keys array/) { Rakomi.discover(ISSUER, http: http(configuration, { "keys" => "x" })) }
   end
 
+  def as_fake(as_document, config = configuration)
+    as_body = as_document.is_a?(String) ? as_document : JSON.generate(as_document)
+    FakeHTTP.new(AS_URL => [200, as_body], CONFIG_URL => [200, JSON.generate(config)],
+                 JWKS_URL => [200, JSON.generate(jwks)])
+  end
+
+  def assert_stops_at_authorization_server(as_document, pattern)
+    fake = as_fake(as_document)
+    assert_refused(pattern) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL], fake.requested
+  end
+
+  def test_a_document_that_is_not_a_json_object_moves_on
+    ["[]", "\"x\"", "1", "null", "true"].each do |body|
+      fake = as_fake(body)
+      assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer, body
+      assert_equal [AS_URL, CONFIG_URL, JWKS_URL], fake.requested, body
+    end
+  end
+
+  def test_two_documents_that_are_not_json_objects_fail
+    fake = FakeHTTP.new(AS_URL => [200, "[]"], CONFIG_URL => [200, "[1]"])
+    assert_refused(/openid-configuration at .* is not a JSON object/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_two_unparseable_documents_fail
+    fake = FakeHTTP.new(AS_URL => [200, "<html>"], CONFIG_URL => [200, "{"])
+    assert_refused(/openid-configuration at .* is not valid JSON/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_a_deeply_nested_document_moves_on
+    fake = as_fake("#{"[" * 200}#{"]" * 200}")
+    assert_equal ISSUER, Rakomi.discover(ISSUER, http: fake).issuer
+  end
+
+  def test_an_empty_object_stops_discovery
+    assert_stops_at_authorization_server({}, /oauth-authorization-server lacks issuer/)
+  end
+
+  def test_a_wrong_typed_field_stops_discovery
+    {
+      { "issuer" => 1 } => /issuer must be a string/,
+      { "issuer" => nil } => /issuer must be a string/,
+      { "response_types_supported" => "code" } => /response_types_supported must be an array of strings/,
+      { "response_types_supported" => [1] } => /response_types_supported must be an array of strings/,
+      { "scopes_supported" => nil } => /scopes_supported must be an array of strings/,
+      { "grant_types_supported" => "authorization_code" } => /grant_types_supported must be an array/,
+      { "jwks_uri" => 1 } => /jwks_uri must be a string/,
+      { "userinfo_endpoint" => nil } => /userinfo_endpoint must be a string/,
+      { "registration_endpoint" => {} } => /registration_endpoint must be a string/
+    }.each do |overrides, pattern|
+      assert_stops_at_authorization_server(as_metadata(overrides), pattern)
+    end
+  end
+
+  def test_authorization_server_metadata_missing_a_required_field_stops_discovery
+    %w[authorization_endpoint token_endpoint jwks_uri response_types_supported].each do |field|
+      assert_stops_at_authorization_server(as_metadata.except(field), /oauth-authorization-server lacks #{field}/)
+      assert_stops_at_authorization_server(as_metadata(field => field.end_with?("supported") ? [] : ""),
+                                           /oauth-authorization-server lacks #{field}/)
+    end
+  end
+
+  def test_openid_configuration_needs_the_openid_fields
+    %w[subject_types_supported id_token_signing_alg_values_supported].each do |field|
+      config = configuration.except(field)
+      assert_refused(/openid-configuration lacks #{field}/) { Rakomi.discover(ISSUER, http: http(config)) }
+    end
+  end
+
+  def test_authorization_server_metadata_with_a_non_https_endpoint_stops_discovery
+    assert_stops_at_authorization_server(as_metadata("token_endpoint" => "http://api.rakomi.com/oauth/token"),
+                                         /token_endpoint must be an https URL/)
+  end
+
+  def test_refuses_every_http_endpoint
+    %w[userinfo_endpoint revocation_endpoint end_session_endpoint introspection_endpoint
+       device_authorization_endpoint pushed_authorization_request_endpoint].each do |field|
+      config = configuration(field => "http://api.rakomi.com/x")
+      assert_refused(/#{field} must be an https URL/) { Rakomi.discover(ISSUER, http: http(config)) }
+    end
+  end
+
+  def test_refuses_a_document_url_with_user_information_without_showing_it
+    %w[jwks_uri token_endpoint end_session_endpoint].each do |field|
+      config = configuration(field => "https://user:secret@api.rakomi.com/x")
+      error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: http(config)) }
+      assert_match(/#{field} must not carry user information/, error.message)
+      refute_match(/secret|user:/, error.message)
+    end
+  end
+
+  def test_refuses_an_unparseable_document_url
+    ["https://", "https://api.rakomi.com/a b", "api.rakomi.com/x", "https://a\\b@c/x", ""].each do |url|
+      config = configuration("token_endpoint" => url)
+      assert_raises(Rakomi::DiscoveryError, url) { Rakomi.discover(ISSUER, http: http(config)) }
+    end
+  end
+
+  def test_shows_a_long_issuer_cut_and_without_user_information
+    other = "https://user:secret@evil.example.com/#{"x" * 200}"
+    error = assert_raises(Rakomi::DiscoveryError) do
+      Rakomi.discover(ISSUER, http: http(configuration("issuer" => other)))
+    end
+    assert_match(/names issuer "https:\/\/evil\.example\.com\/x+…", expected/, error.message)
+    refute_match(/secret/, error.message)
+    assert_operator error.message.length, :<, 300
+  end
+
+  def test_a_redirect_is_not_followed
+    fake = FakeHTTP.new(AS_URL => [302, ""], CONFIG_URL => [301, ""])
+    assert_refused(/answered HTTP 301/) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal [AS_URL, CONFIG_URL], fake.requested
+  end
+
+  def test_running_out_of_time_stops_discovery
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [200, JSON.generate(jwks)])
+    def fake.get(uri)
+      sleep 0.05
+      super
+    end
+    assert_refused(/timed out/) { Rakomi.discover(ISSUER, timeout: 0.02, http: fake) }
+    assert_equal [AS_URL], fake.requested
+  end
+
+  def test_refuses_a_non_positive_timeout_before_any_request
+    fake = http
+    assert_raises(Rakomi::ConfigurationError) { Rakomi.discover(ISSUER, timeout: 0, http: fake) }
+    assert_empty fake.requested
+  end
+
+  def test_refuses_http_issuer_on_a_name_that_is_not_a_loopback_literal
+    %w[http://localhost.:3001 http://localhost. http://::1 http://::1:3001/t/x http://[0:0:0:0:0:0:0:1]:3001
+       http://127.1:3001].each do |issuer|
+      fake = http
+      assert_raises(Rakomi::ConfigurationError, issuer) { Rakomi.discover(issuer, http: fake) }
+      assert_empty fake.requested, issuer
+    end
+  end
+
+  def test_a_loopback_issuer_accepts_http_only_on_a_loopback_host
+    base = "http://[::1]:3001"
+    issuer = "#{base}/t/tn_x"
+    loopback = configuration("issuer" => issuer, "jwks_uri" => "#{base}/jwks.json", "token_endpoint" => "#{base}/token",
+                             "authorization_endpoint" => "http://localhost:3000/authorize")
+    fake = FakeHTTP.new("#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(loopback)],
+                        "#{base}/jwks.json" => [200, JSON.generate(jwks)])
+    assert_equal issuer, Rakomi.discover(issuer, http: fake).issuer
+
+    remote = loopback.merge("userinfo_endpoint" => "http://api.rakomi.com/oauth/userinfo")
+    fake = FakeHTTP.new("#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(remote)])
+    assert_refused(/userinfo_endpoint must be an https URL/) { Rakomi.discover(issuer, http: fake) }
+  end
+
+  def test_an_https_issuer_refuses_http_even_on_a_loopback_host
+    config = configuration("userinfo_endpoint" => "http://localhost:3001/oauth/userinfo")
+    assert_refused(/userinfo_endpoint must be an https URL/) { Rakomi.discover(ISSUER, http: http(config)) }
+  end
+
+  def test_a_failed_jwks_names_no_document_url
+    fake = FakeHTTP.new(CONFIG_URL => [200, JSON.generate(configuration)], JWKS_URL => [500, ""])
+    error = assert_raises(Rakomi::DiscoveryError) { Rakomi.discover(ISSUER, http: fake) }
+    assert_equal "jwks answered HTTP 500", error.message
+  end
+
   def test_results_are_frozen
     discovery = Rakomi.discover(ISSUER, http: http)
     assert_predicate discovery.configuration, :frozen?
@@ -323,7 +490,7 @@ class HTTPClientTest < Minitest::Test
     end
   end
 
-  def test_passes_timeouts_and_peer_verification
+  def test_passes_the_time_left_and_peer_verification
     seen = nil
     capture = lambda do |_host, _port, **options|
       seen = options
@@ -331,13 +498,61 @@ class HTTPClientTest < Minitest::Test
     end
     with_net_http_start(capture) do
       assert_raises(Rakomi::DiscoveryError) do
-        Rakomi::HTTPClient.new(open_timeout: 2, read_timeout: 3).get(URI("https://api.rakomi.com/x"))
+        Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(3)).get(URI("https://api.rakomi.com/x"))
       end
     end
     assert_equal true, seen[:use_ssl]
     assert_equal OpenSSL::SSL::VERIFY_PEER, seen[:verify_mode]
-    assert_equal 2, seen[:open_timeout]
-    assert_equal 3, seen[:read_timeout]
+    %i[open_timeout read_timeout write_timeout ssl_timeout].each do |key|
+      assert_operator seen[key], :<=, 3, key
+      assert_operator seen[key], :>, 2, key
+    end
+  end
+
+  def test_a_timeout_after_the_deadline_is_a_timeout
+    deadline = Rakomi::Deadline.new(0.01)
+    sleep 0.02
+    with_net_http_start(->(*_args, **_kwargs) { raise "must not connect" }) do
+      error = assert_raises(Rakomi::DiscoveryError) do
+        Rakomi::HTTPClient.new(deadline: deadline).get(URI("https://api.rakomi.com/x"))
+      end
+      assert_match(/timed out/, error.message)
+    end
+  end
+
+  def test_refuses_a_non_positive_timeout
+    [0, -1, "5", nil].each do |timeout|
+      assert_raises(Rakomi::ConfigurationError, timeout.inspect) { Rakomi::Deadline.new(timeout) }
+    end
+  end
+
+  def test_the_body_cap_holds_while_reading
+    response = Object.new
+    def response.read_body
+      yield "a" * 600_000
+      yield "a" * 600_000
+      raise "read past the cap"
+    end
+    http = Object.new
+    def http.read_timeout=(_value); end
+    client = Rakomi::HTTPClient.new
+    error = assert_raises(Rakomi::DiscoveryError) { client.send(:read_body, http, response) }
+    assert_match(/exceeds 1048576 bytes/, error.message)
+  end
+
+  def test_the_deadline_holds_while_reading
+    response = Object.new
+    def response.read_body
+      yield "{"
+      sleep 0.05
+      yield "}"
+      raise "read past the deadline"
+    end
+    http = Object.new
+    def http.read_timeout=(_value); end
+    client = Rakomi::HTTPClient.new(deadline: Rakomi::Deadline.new(0.02))
+    error = assert_raises(Rakomi::DiscoveryError) { client.send(:read_body, http, response) }
+    assert_match(/timed out/, error.message)
   end
 
   private

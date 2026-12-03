@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0
+
+Security: `Rakomi.discover` checks every field of a document it reads, and the whole call has one time limit.
+
+- Breaking: `Rakomi.discover(issuer, timeout: 10)` replaces `open_timeout:` and `read_timeout:`. `timeout` is
+  the time the whole call may take, every request and read included; it used to be 5 seconds per connection
+  and per read. When the time is up, discovery stops with `Rakomi::DiscoveryError`; it does not move on to the
+  next URL. A `timeout` that is not a positive number raises `Rakomi::ConfigurationError`.
+- Breaking: `Rakomi::HTTPClient.new` takes `deadline:` (a `Rakomi::Deadline`) instead of `open_timeout:` and
+  `read_timeout:`.
+- Breaking: plain `http` URLs in a document are accepted only when the issuer itself is on `localhost`,
+  `127.0.0.1` or `[::1]`, and the URL is too. An `https` issuer used to accept an `http` URL on a loopback host.
+- Breaking: `jwks_uri` and every field whose name ends in `_endpoint` (`userinfo_endpoint`,
+  `revocation_endpoint`, `end_session_endpoint`, `device_authorization_endpoint` and the rest) must be an
+  `https` URL without user information. Before, only eight named fields were checked.
+- Breaking: a field of the wrong type stops discovery: a URL field that is not a string, or
+  `response_types_supported`, `subject_types_supported`, `id_token_signing_alg_values_supported`,
+  `scopes_supported`, `grant_types_supported`, `response_modes_supported`,
+  `token_endpoint_auth_methods_supported`, `code_challenge_methods_supported` or `claims_supported` that is not
+  a list of strings. JSON `null` counts as the wrong type. A required field that is an empty string or an empty
+  list counts as missing.
+- The issuer a document names is compared before anything else in it is checked.
+- Error messages never show user information or a URL taken from a document, and show an issuer cut to 80
+  characters.
+- `Rakomi::Discovery#end_session_endpoint` and `#revocation_endpoint`.
+
 ## 0.2.0
 
 Security: `Rakomi.discover` no longer has a default issuer.

@@ -4,6 +4,9 @@ source "https://rubygems.org"
 
 gemspec
 
+# The rakomi gem of this repository, at the version the gemspec requires.
+gem "rakomi", path: "../rakomi"
+
 gem "minitest", ">= 5.20"
 gem "rack-test", ">= 2.1"
 gem "rake", ">= 13"
