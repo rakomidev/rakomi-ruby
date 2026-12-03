@@ -78,8 +78,9 @@ module Rakomi
     end
 
     # Characters never written as they are in an error message: controls (Cc, 0x7F and C1 included), format
-    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp).
-    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/
+    # characters (Cf, bidi controls included), line and paragraph separators (Zl, Zp), unassigned code points (Cn,
+    # as of the Unicode version of the running Ruby; noncharacters included) and private use characters (Co).
+    UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cn}\p{Co}]/
 
     # The value as it may appear in an error message: no user information, at most 80 characters, quoted and
     # escaped.

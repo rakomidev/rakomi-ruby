@@ -29,6 +29,8 @@ thread outlives the time limit of `Rakomi.discover`.
   JSON and moves on (now tested).
 - The depth count of the scan never goes below zero, as in every Rakomi SDK: closing brackets before the opening
   ones (`{}}}}` followed by `[[[[…`) can no longer hide how deep a document nests.
+- Error messages also escape unassigned code points (Unicode category Cn, as of the Unicode version of the
+  running Ruby; noncharacters such as U+FFFF included) and private use characters (Co), as every Rakomi SDK does.
 
 ## 0.3.1
 

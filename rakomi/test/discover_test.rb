@@ -565,11 +565,14 @@ class DiscoverTest < Minitest::Test
     assert_operator error.message.length, :<, 300
   end
 
-  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls) and line or paragraph separators
-  # from the document or the issuer are written as escapes, never as they are.
+  # Controls (0x7F, C1 such as NEL and CSI), format characters (bidi controls), line or paragraph separators,
+  # unassigned code points (Cn, noncharacters included) and private use characters (Co) from the document or the
+  # issuer are written as escapes, never as they are.
   UNSAFE_CHARACTERS = { "\u007F" => '\u007F', "\u0085" => '\u0085', "\u009B" => '\u009B', "\u202E" => '\u202E',
                         "\u2028" => '\u2028', "\u2029" => '\u2029', "\u0000" => '\u0000', "\e" => '\u001B',
-                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}' }.freeze
+                        "\u200F" => '\u200F', "\u{E0001}" => '\u{E0001}', "\u0378" => '\u0378',
+                        "\uFFFF" => '\uFFFF', "\u{50000}" => '\u{50000}', "\uE000" => '\uE000',
+                        "\u{F0000}" => '\u{F0000}', "\u{10FFFD}" => '\u{10FFFD}' }.freeze
 
   def assert_escaped(message, raw, escaped)
     refute_includes message, raw, escaped
