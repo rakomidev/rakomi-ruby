@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+No change; released together with omniauth-rakomi 0.4.1.
+
 ## 0.4.0
 
 No change; released together with omniauth-rakomi 0.4.0.

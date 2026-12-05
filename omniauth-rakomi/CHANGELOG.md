@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
+
+Sign-out also runs on a DELETE, with the same CSRF check as a POST.
 
 - The sign-out at `/auth/rakomi/logout` also runs on a DELETE, with the same CSRF check as a POST, so Rails'
   `button_to ..., method: :delete` (a POST that `Rack::MethodOverride` turns into a DELETE) signs out. Before,
