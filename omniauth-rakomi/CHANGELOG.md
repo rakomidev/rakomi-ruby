@@ -8,6 +8,9 @@
   carried only `post_logout_redirect_uri`, which the issuer cannot tie to a client, so it did not redirect back.
   The `state` is kept in the session under `"omniauth.rakomi.logout_state"`; the README shows how to compare it
   on return.
+- A token answer the callback drops (its `id_token` fails verification, it has no usable access token, or the
+  userinfo request fails) has its refresh token revoked at the issuer's `revocation_endpoint` (RFC 7009). Before,
+  the refresh token was dropped with the answer and stayed valid until it expired.
 
 ## 0.3.4
 

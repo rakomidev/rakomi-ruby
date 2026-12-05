@@ -160,7 +160,8 @@ module OmniAuth
         @discovery = discovery
       end
 
-      %i[issuer authorization_endpoint token_endpoint userinfo_endpoint jwks_uri end_session_endpoint].each do |name|
+      %i[issuer authorization_endpoint token_endpoint userinfo_endpoint jwks_uri end_session_endpoint
+         revocation_endpoint].each do |name|
         define_method(name) { @discovery.public_send(name) }
       end
 
@@ -175,6 +176,28 @@ module OmniAuth
         when Array then value.each { |item| deep_freeze(item) }
         end
         value.freeze
+      end
+    end
+
+    # The client of the token request. It notes the refresh token of every 2xx token answer before the answer is
+    # read, so the refresh token of an answer that is then refused (no access token, an unknown token type) is
+    # still known and can be revoked.
+    class TokenClient < ::OpenIDConnect::Client
+      attr_reader :issued_refresh_token
+
+      private
+
+      def handle_response
+        super do
+          response = yield
+          note_refresh_token(response.body) if response.status.between?(200, 299)
+          response
+        end
+      end
+
+      def note_refresh_token(body)
+        token = body["refresh_token"] if body.is_a?(Hash)
+        @issued_refresh_token = token if token.is_a?(String) && !token.empty?
       end
     end
   end
@@ -206,7 +229,8 @@ module OmniAuth
         token_endpoint: nil,
         userinfo_endpoint: nil,
         jwks_uri: nil,
-        end_session_endpoint: nil
+        end_session_endpoint: nil,
+        revocation_endpoint: nil
       }
 
       def initialize(app, *args, &block)
@@ -218,8 +242,13 @@ module OmniAuth
         with_checked_issuer { super }
       end
 
+      # A token answer the callback does not hand to the app (its ID token fails verification, it has no usable
+      # access token, the userinfo request fails) has its refresh token revoked at the issuer's revocation_endpoint
+      # (RFC 7009), so the session it started does not outlive the failed sign-in.
       def callback_phase
         with_checked_issuer { super }
+      ensure
+        revoke_dropped_refresh_token
       end
 
       def other_phase
@@ -254,6 +283,15 @@ module OmniAuth
         uri.to_s
       end
 
+      def client
+        @client ||= OmniAuth::Rakomi::TokenClient.new(client_options)
+      end
+
+      def discover!
+        super
+        client_options.revocation_endpoint = config.revocation_endpoint if options.discovery
+      end
+
       # The session key under which the app keeps the ID token of the sign-in for the logout,
       # "omniauth.rakomi.id_token" for a strategy named :rakomi.
       def id_token_session_key
@@ -267,6 +305,18 @@ module OmniAuth
       end
 
       private
+
+      # A failed revocation is logged without the token and does not replace the reason the callback failed.
+      def revoke_dropped_refresh_token
+        return if env["omniauth.auth"] || @client.nil?
+
+        refresh_token = @client.issued_refresh_token
+        return unless refresh_token && @client.revocation_endpoint
+
+        @client.revoke!(refresh_token: refresh_token, client_auth_method: options.client_auth_method)
+      rescue StandardError => e
+        log :warn, "the refresh token of a dropped token answer was not revoked: #{e.class}"
+      end
 
       def with_checked_issuer
         OmniAuth::Rakomi::Issuer.check!(options.issuer)

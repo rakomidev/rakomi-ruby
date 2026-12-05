@@ -71,12 +71,22 @@ without the `follow_redirects` middleware, so a 3xx answer from either endpoint 
 failure and is never followed; the tests cover 302, 307 and 308. Do not add `follow_redirects` through
 `Rack::OAuth2.http_config` or `OpenIDConnect.http_config` (or any other global Faraday configuration they pick
 up): a followed 307 or 308 resends the token request, with the authorization code and the PKCE `code_verifier`,
-to the host named in `Location`, and a followed userinfo request carries the access token there. The logout is a
-browser redirect to `end_session_endpoint`; the strategy makes no request to it.
+to the host named in `Location`, and a followed userinfo request carries the access token there. The revocation
+request of a dropped token answer goes through the same `rack-oauth2` client. The logout is a browser redirect to
+`end_session_endpoint`; the strategy makes no request to it.
 
 OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that request against CSRF (in Rails, with
 `omniauth-rails_csrf_protection`). After the callback, `request.env["omniauth.auth"]` holds the user, with
 `uid` set to the `sub` claim.
+
+### A token answer the callback does not hand to your app
+
+When the callback receives a token answer and then drops it (its `id_token` fails verification, it has no
+usable access token, or the userinfo request fails), the strategy revokes the refresh token of that answer at
+the issuer's `revocation_endpoint` (RFC 7009) with the client credentials of the token request, and the callback
+ends with an OmniAuth failure as before. A failed revocation is logged as a warning without the token and does
+not change the failure. An answer handed to your app is never revoked: its tokens are yours, in
+`request.env["omniauth.auth"].credentials`.
 
 ### Sign-out
 
