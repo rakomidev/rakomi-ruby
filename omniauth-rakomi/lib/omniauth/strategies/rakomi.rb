@@ -182,10 +182,23 @@ module OmniAuth
     # The client of the token request. It notes the refresh token of every 2xx token answer before the answer is
     # read, so the refresh token of an answer that is then refused (no access token, an unknown token type) is
     # still known and can be revoked.
+    # The token and revocation requests have time limits: OPEN_TIMEOUT seconds to connect, TIMEOUT seconds for
+    # each read or write. Faraday sets none by default.
     class TokenClient < ::OpenIDConnect::Client
+      OPEN_TIMEOUT = 5
+      TIMEOUT = 10
+
       attr_reader :issued_refresh_token
 
       private
+
+      # rack-oauth2 builds a new Faraday client for each token and revocation request here.
+      def authenticated_context_from(*args)
+        headers, params, http_client, options = super
+        http_client.options.open_timeout = OPEN_TIMEOUT
+        http_client.options.timeout = TIMEOUT
+        [headers, params, http_client, options]
+      end
 
       def handle_response
         super do
@@ -251,15 +264,28 @@ module OmniAuth
         revoke_dropped_refresh_token
       end
 
+      # The logout acts only on a POST, checked like the request phase of OmniAuth 2: the setup phase, then
+      # OmniAuth.config.request_validation_phase (OmniAuth's authenticity token check by default, Rails' CSRF
+      # token check with omniauth-rails_csrf_protection). A failed check ends with the OmniAuth failure message
+      # authenticity_error. A request with any other method goes on to the app, as a GET to the request path does.
       def other_phase
         return super unless logout_path_pattern.match?(current_path)
+        return call_app! unless request.post?
 
+        # OmniAuth sets omniauth.strategy only on the request and callback paths; the setup phase reads it.
+        env["omniauth.strategy"] = self
+        setup_phase
+        # A hook set to nil or false is skipped, as OmniAuth does.
+        validation = OmniAuth.config.request_validation_phase
+        validation.call(env) if validation
         # omniauth_openid_connect builds end_session_uri twice; here it is built once, as it makes a new state.
         with_checked_issuer do
           discover!
           uri = end_session_uri
           uri ? redirect(uri) : call_app!
         end
+      rescue OmniAuth::AuthenticityError => e
+        fail!(:authenticity_error, e)
       end
 
       # The browser logout (OpenID Connect RP-Initiated Logout 1.0, section 2): end_session_endpoint with
