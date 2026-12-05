@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+Security: sign-out runs only on a POST that passes the CSRF check.
 
 - Breaking: the sign-out at `/auth/rakomi/logout` runs only on a POST that passes
   `OmniAuth.config.request_validation_phase`, the CSRF check of the sign-in request; a POST that fails it ends
