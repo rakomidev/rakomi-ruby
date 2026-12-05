@@ -741,4 +741,209 @@ class StrategyTest < Minitest::Test
     authorize_redirect
     assert_equal ["https://id.example.com"], @discovered_issuers
   end
+
+  END_SESSION = "#{ISSUER}/oauth/logout".freeze
+  REVOCATION = "#{ISSUER}/oauth/revoke".freeze
+  POST_LOGOUT = "https://app.example.com/signed-out"
+
+  # Discovery of ISSUER with these fields added to the document (and the given keys, if any).
+  def discover_with(extra, keys: nil)
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      discovery = test.discovery_for(issuer)
+      Rakomi::Discovery.new(configuration: discovery.configuration.merge(extra).compact,
+                            jwks: keys ? { "keys" => keys } : discovery.jwks)
+    end
+    OmniAuth::Rakomi::DiscoveryCache.clear
+  end
+
+  def logout(session)
+    get "/auth/rakomi/logout", {}, "rack.session" => session
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal END_SESSION, "#{location.scheme}://#{location.host}#{location.path}"
+    URI.decode_www_form(location.query.to_s).to_h
+  end
+
+  # OpenID Connect RP-Initiated Logout 1.0, section 2: without an ID token the request names the client with
+  # client_id, so the issuer can end the session and honour post_logout_redirect_uri.
+  def test_the_logout_names_the_client_and_carries_a_state_without_an_id_token
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    session = {}
+    query = logout(session)
+
+    assert_equal %w[client_id post_logout_redirect_uri state], query.keys.sort
+    assert_equal "client-123", query["client_id"]
+    assert_equal POST_LOGOUT, query["post_logout_redirect_uri"]
+    assert_match(/\A\h{32}\z/, query["state"])
+    assert_equal query["state"], session["omniauth.rakomi.logout_state"]
+  end
+
+  def test_the_logout_adds_the_id_token_hint_the_app_kept_in_the_session
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    session = { "omniauth.rakomi.id_token" => "the.id.token" }
+    query = logout(session)
+
+    assert_equal %w[client_id id_token_hint post_logout_redirect_uri state], query.keys.sort
+    assert_equal "the.id.token", query["id_token_hint"]
+    assert_equal "client-123", query["client_id"]
+    refute session.key?("omniauth.rakomi.id_token")
+  end
+
+  def test_each_logout_carries_a_new_state
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    refute_equal logout({})["state"], logout({})["state"]
+  end
+
+  def test_the_logout_without_a_post_logout_redirect_uri_still_names_the_client
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    query = logout({})
+    assert_equal %w[client_id state], query.keys.sort
+  end
+
+  def test_the_logout_passes_through_when_the_issuer_has_no_end_session_endpoint
+    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    assert_equal 404, last_response.status
+  end
+
+  # Faraday stubs for the token and revocation requests (rack-oauth2) and the userinfo request (openid_connect).
+  def with_stubbed_http(stubs)
+    clients = [Rack::OAuth2, OpenIDConnect]
+    originals = clients.map { |mod| mod.method(:http_client) }
+    clients.each do |mod|
+      mod.singleton_class.send(:remove_method, :http_client)
+      mod.define_singleton_method(:http_client) do |*|
+        Faraday.new do |faraday|
+          faraday.request :url_encoded
+          faraday.response :json
+          faraday.adapter :test, stubs
+        end
+      end
+    end
+    yield
+  ensure
+    clients.zip(originals).each do |mod, original|
+      mod.singleton_class.send(:remove_method, :http_client)
+      mod.define_singleton_method(:http_client, original)
+    end
+  end
+
+  def id_token_signed_with(key, nonce)
+    claims = { iss: ISSUER, sub: "u1", aud: "client-123", nonce: nonce, exp: Time.now.to_i + 60,
+               iat: Time.now.to_i }
+    JSON::JWT.new(claims).tap { |jwt| jwt.kid = "k1" }.sign(key, :RS256).to_s
+  end
+
+  # Runs a callback against a token endpoint that answers what `token_answer` returns ([status, JSON body]) and
+  # records every revocation request. Returns the revocation requests and the error the callback failed with
+  # (nil when it handed the answer to the app).
+  def callback_with(token_answer, userinfo: [200, { "sub" => "u1" }], revocation: 200, discovery: {})
+    key = OpenSSL::PKey::RSA.generate(2048)
+    discover_with({ "revocation_endpoint" => REVOCATION }.merge(discovery),
+                  keys: [JSON::JWK.new(key.public_key).merge("kid" => "k1").to_hash])
+    revoked = []
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("#{ISSUER}/oauth/token") do
+        status, body = token_answer.call(key)
+        [status, { "Content-Type" => "application/json" }, JSON.generate(body)]
+      end
+      stub.post(REVOCATION) do |env|
+        revoked << URI.decode_www_form(env.body).to_h.merge("authorization" => env.request_headers["Authorization"])
+        [revocation, { "Content-Type" => "application/json" }, "{}"]
+      end
+      stub.get("#{ISSUER}/oauth/userinfo") do
+        [userinfo[0], { "Content-Type" => "application/json" }, JSON.generate(userinfo[1])]
+      end
+    end
+    @strategy_options = { issuer: ISSUER, client_options: CLIENT_OPTIONS.merge(secret: "client-secret") }
+    with_stubbed_http(stubs) do
+      get "/auth/rakomi/callback", { "code" => "c", "state" => "s" },
+          "rack.session" => { "omniauth.state" => "s", "omniauth.nonce" => "n", "omniauth.pkce.verifier" => "v" }
+    end
+    error = last_request.env["omniauth.error"]
+    if error
+      assert_equal 302, last_response.status
+      assert_equal "/auth/failure", URI(last_response.headers["Location"]).path
+      assert_nil last_request.env["omniauth.auth"]
+    end
+    [revoked, error]
+  end
+
+  def answer(id_token, **fields)
+    { "access_token" => "the-access-token", "token_type" => "Bearer", "expires_in" => 900,
+      "refresh_token" => "the-refresh-token", "id_token" => id_token }.merge(fields.transform_keys(&:to_s)).compact
+  end
+
+  def assert_refresh_token_revoked(revoked)
+    assert_equal 1, revoked.size
+    assert_equal "the-refresh-token", revoked.first["token"]
+    assert_equal "refresh_token", revoked.first["token_type_hint"]
+    assert_match(/\ABasic /, revoked.first["authorization"])
+  end
+
+  def test_an_answer_whose_id_token_fails_verification_has_its_refresh_token_revoked
+    other_key = OpenSSL::PKey::RSA.generate(2048)
+    revoked, error = callback_with(->(_key) { [200, answer(id_token_signed_with(other_key, "n"))] })
+    refute_nil error
+    assert_nil last_request.env["omniauth.auth"]
+    assert_refresh_token_revoked(revoked)
+  end
+
+  def test_an_answer_with_a_wrong_nonce_has_its_refresh_token_revoked
+    revoked, error = callback_with(->(key) { [200, answer(id_token_signed_with(key, "other"))] })
+    refute_nil error
+    assert_refresh_token_revoked(revoked)
+  end
+
+  def test_a_2xx_answer_without_an_access_token_has_its_refresh_token_revoked
+    revoked, error = callback_with(->(key) { [200, answer(id_token_signed_with(key, "n"), access_token: nil)] })
+    refute_nil error
+    assert_refresh_token_revoked(revoked)
+  end
+
+  def test_a_2xx_answer_with_an_unusable_token_type_has_its_refresh_token_revoked
+    revoked, error = callback_with(->(key) { [200, answer(id_token_signed_with(key, "n"), token_type: "N_A")] })
+    refute_nil error
+    assert_refresh_token_revoked(revoked)
+  end
+
+  def test_an_answer_dropped_when_the_userinfo_request_fails_has_its_refresh_token_revoked
+    revoked, = callback_with(->(key) { [200, answer(id_token_signed_with(key, "n"))] }, userinfo: [500, {}])
+    assert_nil last_request.env["omniauth.auth"]
+    assert_refresh_token_revoked(revoked)
+  end
+
+  def test_an_answer_handed_to_the_app_is_not_revoked
+    revoked, error = callback_with(->(key) { [200, answer(id_token_signed_with(key, "n"))] })
+    assert_nil error
+    assert_empty revoked
+    credentials = last_request.env["omniauth.auth"]["credentials"]
+    assert_equal "the-refresh-token", credentials["refresh_token"]
+    refute_nil credentials["id_token"]
+  end
+
+  def test_a_failed_revocation_does_not_hide_why_the_answer_was_dropped
+    other_key = OpenSSL::PKey::RSA.generate(2048)
+    revoked, error = callback_with(->(_key) { [200, answer(id_token_signed_with(other_key, "n"))] },
+                                   revocation: 503)
+    assert_equal 1, revoked.size
+    assert_kind_of JSON::JWS::VerificationFailed, error
+  end
+
+  def test_without_a_revocation_endpoint_nothing_is_sent
+    other_key = OpenSSL::PKey::RSA.generate(2048)
+    revoked, error = callback_with(->(_key) { [200, answer(id_token_signed_with(other_key, "n"))] },
+                                   discovery: { "revocation_endpoint" => nil })
+    refute_nil error
+    assert_empty revoked
+  end
+
+  def test_an_error_answer_from_the_token_endpoint_sends_no_revocation
+    revoked, = callback_with(->(_key) { [400, { "error" => "invalid_grant" }] })
+    assert_empty revoked
+  end
 end

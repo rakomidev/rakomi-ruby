@@ -71,12 +71,47 @@ without the `follow_redirects` middleware, so a 3xx answer from either endpoint 
 failure and is never followed; the tests cover 302, 307 and 308. Do not add `follow_redirects` through
 `Rack::OAuth2.http_config` or `OpenIDConnect.http_config` (or any other global Faraday configuration they pick
 up): a followed 307 or 308 resends the token request, with the authorization code and the PKCE `code_verifier`,
-to the host named in `Location`, and a followed userinfo request carries the access token there. The logout is a
-browser redirect to `end_session_endpoint`; the strategy makes no request to it.
+to the host named in `Location`, and a followed userinfo request carries the access token there. The revocation
+request of a dropped token answer goes through the same `rack-oauth2` client. The logout is a browser redirect to
+`end_session_endpoint`; the strategy makes no request to it.
 
 OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that request against CSRF (in Rails, with
 `omniauth-rails_csrf_protection`). After the callback, `request.env["omniauth.auth"]` holds the user, with
 `uid` set to the `sub` claim.
+
+### A token answer the callback does not hand to your app
+
+When the callback receives a token answer and then drops it (its `id_token` fails verification, it has no
+usable access token, or the userinfo request fails), the strategy revokes the refresh token of that answer at
+the issuer's `revocation_endpoint` (RFC 7009) with the client credentials of the token request, and the callback
+ends with an OmniAuth failure as before. A failed revocation is logged as a warning without the token and does
+not change the failure. An answer handed to your app is never revoked: its tokens are yours, in
+`request.env["omniauth.auth"].credentials`.
+
+### Sign-out
+
+A request to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
+RP-Initiated Logout 1.0) with:
+
+- `client_id`, the `identifier` of `client_options`;
+- `post_logout_redirect_uri`, when you set the `post_logout_redirect_uri` option. The issuer redirects back only
+  to a URI registered for that client, compared exactly;
+- `state`, a new random value for each sign-out, kept in the session under `"omniauth.rakomi.logout_state"`;
+- `id_token_hint`, when your app kept the ID token of the sign-in in the session under
+  `"omniauth.rakomi.id_token"`. The strategy takes it out of the session.
+
+```ruby
+# After the callback:
+session["omniauth.rakomi.id_token"] = request.env["omniauth.auth"].credentials.id_token
+
+# On the page at post_logout_redirect_uri:
+expected = session.delete("omniauth.rakomi.logout_state")
+signed_out = expected && Rack::Utils.secure_compare(expected, params[:state].to_s)
+```
+
+The keys follow the strategy's `name` (`"omniauth.<name>.id_token"`, `"omniauth.<name>.logout_state"`). End your
+app's own session before you send the browser to `/auth/rakomi/logout`; the strategy redirects without calling
+your app. Without an `end_session_endpoint` in the issuer's discovery document the request goes on to your app.
 
 ## License
 
