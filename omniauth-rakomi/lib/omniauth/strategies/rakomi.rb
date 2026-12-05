@@ -225,7 +225,45 @@ module OmniAuth
       def other_phase
         return super unless logout_path_pattern.match?(current_path)
 
-        with_checked_issuer { super }
+        # omniauth_openid_connect builds end_session_uri twice; here it is built once, as it makes a new state.
+        with_checked_issuer do
+          discover!
+          uri = end_session_uri
+          uri ? redirect(uri) : call_app!
+        end
+      end
+
+      # The browser logout (OpenID Connect RP-Initiated Logout 1.0, section 2): end_session_endpoint with
+      # client_id, post_logout_redirect_uri when the option is set, a new state, and id_token_hint when the app
+      # kept the ID token in the session under id_token_session_key. The ID token is taken out of the session; the
+      # state is kept there under logout_state_session_key for the app to compare with the state the issuer
+      # returns to post_logout_redirect_uri.
+      def end_session_uri
+        return unless end_session_endpoint_is_valid?
+
+        state = SecureRandom.hex(16)
+        session[logout_state_session_key] = state
+        id_token = session.delete(id_token_session_key)
+        query = { client_id: client_options.identifier }
+        query[:id_token_hint] = id_token if id_token.is_a?(String) && !id_token.empty?
+        query[:post_logout_redirect_uri] = options.post_logout_redirect_uri if options.post_logout_redirect_uri
+        query[:state] = state
+
+        uri = URI(client_options.end_session_endpoint)
+        uri.query = URI.encode_www_form(URI.decode_www_form(uri.query.to_s) + query.to_a)
+        uri.to_s
+      end
+
+      # The session key under which the app keeps the ID token of the sign-in for the logout,
+      # "omniauth.rakomi.id_token" for a strategy named :rakomi.
+      def id_token_session_key
+        "omniauth.#{name}.id_token"
+      end
+
+      # The session key under which the logout keeps the state it sent, "omniauth.rakomi.logout_state" for a
+      # strategy named :rakomi.
+      def logout_state_session_key
+        "omniauth.#{name}.logout_state"
       end
 
       private

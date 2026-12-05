@@ -78,6 +78,31 @@ OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that reques
 `omniauth-rails_csrf_protection`). After the callback, `request.env["omniauth.auth"]` holds the user, with
 `uid` set to the `sub` claim.
 
+### Sign-out
+
+A request to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
+RP-Initiated Logout 1.0) with:
+
+- `client_id`, the `identifier` of `client_options`;
+- `post_logout_redirect_uri`, when you set the `post_logout_redirect_uri` option. The issuer redirects back only
+  to a URI registered for that client, compared exactly;
+- `state`, a new random value for each sign-out, kept in the session under `"omniauth.rakomi.logout_state"`;
+- `id_token_hint`, when your app kept the ID token of the sign-in in the session under
+  `"omniauth.rakomi.id_token"`. The strategy takes it out of the session.
+
+```ruby
+# After the callback:
+session["omniauth.rakomi.id_token"] = request.env["omniauth.auth"].credentials.id_token
+
+# On the page at post_logout_redirect_uri:
+expected = session.delete("omniauth.rakomi.logout_state")
+signed_out = expected && Rack::Utils.secure_compare(expected, params[:state].to_s)
+```
+
+The keys follow the strategy's `name` (`"omniauth.<name>.id_token"`, `"omniauth.<name>.logout_state"`). End your
+app's own session before you send the browser to `/auth/rakomi/logout`; the strategy redirects without calling
+your app. Without an `end_session_endpoint` in the issuer's discovery document the request goes on to your app.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

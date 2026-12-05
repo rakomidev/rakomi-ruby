@@ -741,4 +741,71 @@ class StrategyTest < Minitest::Test
     authorize_redirect
     assert_equal ["https://id.example.com"], @discovered_issuers
   end
+
+  END_SESSION = "#{ISSUER}/oauth/logout".freeze
+  POST_LOGOUT = "https://app.example.com/signed-out"
+
+  # Discovery of ISSUER with these fields added to the document (and the given keys, if any).
+  def discover_with(extra, keys: nil)
+    test = self
+    Rakomi.singleton_class.send(:remove_method, :discover)
+    Rakomi.define_singleton_method(:discover) do |issuer, **|
+      discovery = test.discovery_for(issuer)
+      Rakomi::Discovery.new(configuration: discovery.configuration.merge(extra).compact,
+                            jwks: keys ? { "keys" => keys } : discovery.jwks)
+    end
+    OmniAuth::Rakomi::DiscoveryCache.clear
+  end
+
+  def logout(session)
+    get "/auth/rakomi/logout", {}, "rack.session" => session
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal END_SESSION, "#{location.scheme}://#{location.host}#{location.path}"
+    URI.decode_www_form(location.query.to_s).to_h
+  end
+
+  # OpenID Connect RP-Initiated Logout 1.0, section 2: without an ID token the request names the client with
+  # client_id, so the issuer can end the session and honour post_logout_redirect_uri.
+  def test_the_logout_names_the_client_and_carries_a_state_without_an_id_token
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    session = {}
+    query = logout(session)
+
+    assert_equal %w[client_id post_logout_redirect_uri state], query.keys.sort
+    assert_equal "client-123", query["client_id"]
+    assert_equal POST_LOGOUT, query["post_logout_redirect_uri"]
+    assert_match(/\A\h{32}\z/, query["state"])
+    assert_equal query["state"], session["omniauth.rakomi.logout_state"]
+  end
+
+  def test_the_logout_adds_the_id_token_hint_the_app_kept_in_the_session
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    session = { "omniauth.rakomi.id_token" => "the.id.token" }
+    query = logout(session)
+
+    assert_equal %w[client_id id_token_hint post_logout_redirect_uri state], query.keys.sort
+    assert_equal "the.id.token", query["id_token_hint"]
+    assert_equal "client-123", query["client_id"]
+    refute session.key?("omniauth.rakomi.id_token")
+  end
+
+  def test_each_logout_carries_a_new_state
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    refute_equal logout({})["state"], logout({})["state"]
+  end
+
+  def test_the_logout_without_a_post_logout_redirect_uri_still_names_the_client
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    query = logout({})
+    assert_equal %w[client_id state], query.keys.sort
+  end
+
+  def test_the_logout_passes_through_when_the_issuer_has_no_end_session_endpoint
+    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    assert_equal 404, last_response.status
+  end
 end

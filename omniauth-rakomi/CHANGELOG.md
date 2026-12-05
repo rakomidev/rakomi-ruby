@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- The sign-out redirect to `end_session_endpoint` now always carries `client_id`, a new `state` and, when the
+  option is set, `post_logout_redirect_uri`, and adds `id_token_hint` when the app kept the ID token in the
+  session under `"omniauth.rakomi.id_token"` (OpenID Connect RP-Initiated Logout 1.0, section 2). Before, it
+  carried only `post_logout_redirect_uri`, which the issuer cannot tie to a client, so it did not redirect back.
+  The `state` is kept in the session under `"omniauth.rakomi.logout_state"`; the README shows how to compare it
+  on return.
+
 ## 0.3.4
 
 - Requires `rakomi` 0.3.4: no discovery error keeps a cause that names the host, a deadline that passes during
