@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.5
+
+Security: sign-out names the client, and a dropped token answer has its refresh token revoked.
 
 - The sign-out redirect to `end_session_endpoint` now always carries `client_id`, a new `state` and, when the
   option is set, `post_logout_redirect_uri`, and adds `id_token_hint` when the app kept the ID token in the
