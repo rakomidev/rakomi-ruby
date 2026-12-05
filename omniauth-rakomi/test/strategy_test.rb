@@ -95,7 +95,7 @@ class StrategyTest < Minitest::Test
   CLIENT_OPTIONS = { identifier: "client-123", redirect_uri: "https://app.example.com/auth/rakomi/callback" }.freeze
 
   def app
-    build_app(@strategy_options)
+    @app_override || build_app(@strategy_options)
   end
 
   def build_app(strategy_options)
@@ -863,6 +863,67 @@ class StrategyTest < Minitest::Test
       assert_equal "the.id.token", query["id_token_hint"]
       assert_equal query["state"], session["omniauth.rakomi.logout_state"]
     end
+  end
+
+  def test_a_delete_to_the_logout_redirects_to_the_issuer
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    session = { "omniauth.rakomi.id_token" => "the.id.token" }
+    delete "/auth/rakomi/logout", {}, "rack.session" => session
+
+    assert_equal 302, last_response.status
+    location = URI(last_response.headers["Location"])
+    assert_equal END_SESSION, "#{location.scheme}://#{location.host}#{location.path}"
+    query = URI.decode_www_form(location.query).to_h
+    assert_equal %w[client_id id_token_hint post_logout_redirect_uri state], query.keys.sort
+    assert_equal query["state"], session["omniauth.rakomi.logout_state"]
+  end
+
+  # Rails' button_to method: :delete posts _method=delete; Rack::MethodOverride, ahead of OmniAuth in a Rails
+  # middleware stack, turns the POST into a DELETE. The authenticity token check applies to it as to a POST.
+  def method_override_app
+    options = { client_options: CLIENT_OPTIONS.dup, issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    Rack::Builder.new do
+      use Rack::MethodOverride
+      use OmniAuth::Builder do
+        provider :rakomi, options
+      end
+      run ->(_env) { [404, {}, ["not found"]] }
+    end
+  end
+
+  def test_a_method_override_delete_with_a_valid_authenticity_token_redirects_to_the_issuer
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @app_override = method_override_app
+    with_authenticity_token_check do
+      session = { "omniauth.rakomi.id_token" => "the.id.token" }
+      token = Rack::Protection::AuthenticityToken.token(session)
+      post "/auth/rakomi/logout", { "_method" => "delete", "authenticity_token" => token },
+           "rack.session" => session
+
+      assert_equal "DELETE", last_request.env["REQUEST_METHOD"]
+      assert_equal 302, last_response.status
+      query = URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h
+      assert_equal "the.id.token", query["id_token_hint"]
+      assert_equal query["state"], session["omniauth.rakomi.logout_state"]
+    end
+  end
+
+  def test_a_method_override_delete_without_a_valid_authenticity_token_fails
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @app_override = method_override_app
+    with_authenticity_token_check do
+      session = { "omniauth.rakomi.id_token" => "the.id.token" }
+      post "/auth/rakomi/logout", { "_method" => "delete", "authenticity_token" => "forged" },
+           "rack.session" => session
+
+      assert_equal "DELETE", last_request.env["REQUEST_METHOD"]
+      assert_equal "authenticity_error",
+                   URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h["message"]
+      assert_equal "the.id.token", session["omniauth.rakomi.id_token"]
+      refute session.key?("omniauth.rakomi.logout_state")
+    end
+    assert_empty @discovered_issuers
   end
 
   def test_the_logout_runs_the_setup_phase
