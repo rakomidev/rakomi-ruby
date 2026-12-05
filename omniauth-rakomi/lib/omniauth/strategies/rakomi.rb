@@ -182,10 +182,23 @@ module OmniAuth
     # The client of the token request. It notes the refresh token of every 2xx token answer before the answer is
     # read, so the refresh token of an answer that is then refused (no access token, an unknown token type) is
     # still known and can be revoked.
+    # The token and revocation requests have time limits: OPEN_TIMEOUT seconds to connect, TIMEOUT seconds for
+    # each read or write. Faraday sets none by default.
     class TokenClient < ::OpenIDConnect::Client
+      OPEN_TIMEOUT = 5
+      TIMEOUT = 10
+
       attr_reader :issued_refresh_token
 
       private
+
+      # rack-oauth2 builds a new Faraday client for each token and revocation request here.
+      def authenticated_context_from(*args)
+        headers, params, http_client, options = super
+        http_client.options.open_timeout = OPEN_TIMEOUT
+        http_client.options.timeout = TIMEOUT
+        [headers, params, http_client, options]
+      end
 
       def handle_response
         super do

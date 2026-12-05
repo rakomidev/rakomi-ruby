@@ -8,6 +8,8 @@
   out, so another site can no longer sign users out with a link (and, with `id_token_hint`, without the
   issuer's confirmation). Send the sign-out as a form, e.g. `button_to ..., method: :post`.
 - The sign-out runs the `setup` phase, so an `issuer` set there applies to it as it does to the sign-in.
+- The token request and the revocation request have time limits: 5 seconds to connect and 10 seconds for each
+  read or write (`OmniAuth::Rakomi::TokenClient::OPEN_TIMEOUT` and `TIMEOUT`). Before, they had none.
 
 ## 0.3.5
 

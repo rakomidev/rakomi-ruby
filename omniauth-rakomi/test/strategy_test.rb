@@ -908,12 +908,16 @@ class StrategyTest < Minitest::Test
     discover_with({ "revocation_endpoint" => REVOCATION }.merge(discovery),
                   keys: [JSON::JWK.new(key.public_key).merge("kid" => "k1").to_hash])
     revoked = []
+    @time_limits = {}
+    time_limits = @time_limits
     stubs = Faraday::Adapter::Test::Stubs.new do |stub|
-      stub.post("#{ISSUER}/oauth/token") do
+      stub.post("#{ISSUER}/oauth/token") do |env|
+        time_limits[:token] = [env.request.open_timeout, env.request.timeout]
         status, body = token_answer.call(key)
         [status, { "Content-Type" => "application/json" }, JSON.generate(body)]
       end
       stub.post(REVOCATION) do |env|
+        time_limits[:revocation] = [env.request.open_timeout, env.request.timeout]
         revoked << URI.decode_www_form(env.body).to_h.merge("authorization" => env.request_headers["Authorization"])
         [revocation, { "Content-Type" => "application/json" }, "{}"]
       end
@@ -994,6 +998,15 @@ class StrategyTest < Minitest::Test
                                    revocation: 503)
     assert_equal 1, revoked.size
     assert_kind_of JSON::JWS::VerificationFailed, error
+  end
+
+  def test_the_token_and_revocation_requests_have_time_limits
+    other_key = OpenSSL::PKey::RSA.generate(2048)
+    revoked, = callback_with(->(_key) { [200, answer(id_token_signed_with(other_key, "n"))] })
+    assert_equal 1, revoked.size
+    limits = [OmniAuth::Rakomi::TokenClient::OPEN_TIMEOUT, OmniAuth::Rakomi::TokenClient::TIMEOUT]
+    assert_equal [5, 10], limits
+    assert_equal({ token: limits, revocation: limits }, @time_limits)
   end
 
   def test_without_a_revocation_endpoint_nothing_is_sent

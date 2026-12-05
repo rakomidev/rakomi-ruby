@@ -72,7 +72,8 @@ failure and is never followed; the tests cover 302, 307 and 308. Do not add `fol
 `Rack::OAuth2.http_config` or `OpenIDConnect.http_config` (or any other global Faraday configuration they pick
 up): a followed 307 or 308 resends the token request, with the authorization code and the PKCE `code_verifier`,
 to the host named in `Location`, and a followed userinfo request carries the access token there. The revocation
-request of a dropped token answer goes through the same `rack-oauth2` client. The logout is a browser redirect to
+request of a dropped token answer goes through the same `rack-oauth2` client. The token and revocation requests
+time out after 5 seconds to connect or 10 seconds for a read or write. The logout is a browser redirect to
 `end_session_endpoint`; the strategy makes no request to it.
 
 OmniAuth 2 starts the flow only on a POST to `/auth/rakomi`; protect that request against CSRF (in Rails, with
