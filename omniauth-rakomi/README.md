@@ -91,7 +91,7 @@ not change the failure. An answer handed to your app is never revoked: its token
 
 ### Sign-out
 
-A POST to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
+A POST or a DELETE to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
 RP-Initiated Logout 1.0) with:
 
 - `client_id`, the `identifier` of `client_options`;
@@ -101,11 +101,12 @@ RP-Initiated Logout 1.0) with:
 - `id_token_hint`, when your app kept the ID token of the sign-in in the session under
   `"omniauth.rakomi.id_token"`. The strategy takes it out of the session.
 
-The sign-out runs only on a POST that passes the same check as the sign-in request,
+The sign-out runs only on a POST or a DELETE that passes the same check as the sign-in request,
 `OmniAuth.config.request_validation_phase` (in Rails, `omniauth-rails_csrf_protection` checks the Rails CSRF
-token there). A POST that fails the check ends with the OmniAuth failure message `authenticity_error`. A GET, or
+token there). A request that fails the check ends with the OmniAuth failure message `authenticity_error`. A GET, or
 any other method, goes on to your app and signs nobody out, so another site cannot sign your users out with a
-link or an image. Send the sign-out as a form:
+link or an image. Send the sign-out as a form; `method: :delete` works too (Rails turns the POST into a
+DELETE before the strategy sees it):
 
 ```erb
 <%= button_to "Sign out", "/auth/rakomi/logout", method: :post, data: { turbo: false } %>
@@ -117,12 +118,16 @@ session["omniauth.rakomi.id_token"] = request.env["omniauth.auth"].credentials.i
 
 # On the page at post_logout_redirect_uri:
 expected = session.delete("omniauth.rakomi.logout_state")
-signed_out = expected && Rack::Utils.secure_compare(expected, params[:state].to_s)
+if expected && Rack::Utils.secure_compare(expected, params[:state].to_s)
+  reset_session # the issuer ended its session; now end your app's own
+end
 ```
 
-The keys follow the strategy's `name` (`"omniauth.<name>.id_token"`, `"omniauth.<name>.logout_state"`). End your
-app's own session before the browser posts to `/auth/rakomi/logout`; the strategy redirects without calling
-your app. Without an `end_session_endpoint` in the issuer's discovery document the request goes on to your app.
+The keys follow the strategy's `name` (`"omniauth.<name>.id_token"`, `"omniauth.<name>.logout_state"`). Keep your
+app's session until the browser comes back: the sign-out reads the ID token and the CSRF token from it, and the
+return page reads the `state`, so a `reset_session` before the sign-out loses all three. End your app's session
+on the page at `post_logout_redirect_uri`, after the `state` matches. If the browser does not come back from the
+issuer, your app's session lasts until it expires. The strategy redirects without calling your app. Without an `end_session_endpoint` in the issuer's discovery document the request goes on to your app.
 `data: { turbo: false }` makes the button a plain form post, so the browser follows the redirect to the issuer.
 
 ## License
