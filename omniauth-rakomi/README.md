@@ -90,7 +90,7 @@ not change the failure. An answer handed to your app is never revoked: its token
 
 ### Sign-out
 
-A request to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
+A POST to `/auth/rakomi/logout` redirects the browser to the issuer's `end_session_endpoint` (OpenID Connect
 RP-Initiated Logout 1.0) with:
 
 - `client_id`, the `identifier` of `client_options`;
@@ -99,6 +99,16 @@ RP-Initiated Logout 1.0) with:
 - `state`, a new random value for each sign-out, kept in the session under `"omniauth.rakomi.logout_state"`;
 - `id_token_hint`, when your app kept the ID token of the sign-in in the session under
   `"omniauth.rakomi.id_token"`. The strategy takes it out of the session.
+
+The sign-out runs only on a POST that passes the same check as the sign-in request,
+`OmniAuth.config.request_validation_phase` (in Rails, `omniauth-rails_csrf_protection` checks the Rails CSRF
+token there). A POST that fails the check ends with the OmniAuth failure message `authenticity_error`. A GET, or
+any other method, goes on to your app and signs nobody out, so another site cannot sign your users out with a
+link or an image. Send the sign-out as a form:
+
+```erb
+<%= button_to "Sign out", "/auth/rakomi/logout", method: :post, data: { turbo: false } %>
+```
 
 ```ruby
 # After the callback:
@@ -110,8 +120,9 @@ signed_out = expected && Rack::Utils.secure_compare(expected, params[:state].to_
 ```
 
 The keys follow the strategy's `name` (`"omniauth.<name>.id_token"`, `"omniauth.<name>.logout_state"`). End your
-app's own session before you send the browser to `/auth/rakomi/logout`; the strategy redirects without calling
+app's own session before the browser posts to `/auth/rakomi/logout`; the strategy redirects without calling
 your app. Without an `end_session_endpoint` in the issuer's discovery document the request goes on to your app.
+`data: { turbo: false }` makes the button a plain form post, so the browser follows the redirect to the issuer.
 
 ## License
 

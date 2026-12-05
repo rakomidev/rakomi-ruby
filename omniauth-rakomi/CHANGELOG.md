@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Breaking: the sign-out at `/auth/rakomi/logout` runs only on a POST that passes
+  `OmniAuth.config.request_validation_phase`, the CSRF check of the sign-in request; a POST that fails it ends
+  with the OmniAuth failure message `authenticity_error`. A GET goes on to the app and no longer signs the user
+  out, so another site can no longer sign users out with a link (and, with `id_token_hint`, without the
+  issuer's confirmation). Send the sign-out as a form, e.g. `button_to ..., method: :post`.
+- The sign-out runs the `setup` phase, so an `issuer` set there applies to it as it does to the sign-in.
+
 ## 0.3.5
 
 Security: sign-out names the client, and a dropped token answer has its refresh token revoked.

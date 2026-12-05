@@ -251,15 +251,28 @@ module OmniAuth
         revoke_dropped_refresh_token
       end
 
+      # The logout acts only on a POST, checked like the request phase of OmniAuth 2: the setup phase, then
+      # OmniAuth.config.request_validation_phase (OmniAuth's authenticity token check by default, Rails' CSRF
+      # token check with omniauth-rails_csrf_protection). A failed check ends with the OmniAuth failure message
+      # authenticity_error. A request with any other method goes on to the app, as a GET to the request path does.
       def other_phase
         return super unless logout_path_pattern.match?(current_path)
+        return call_app! unless request.post?
 
+        # OmniAuth sets omniauth.strategy only on the request and callback paths; the setup phase reads it.
+        env["omniauth.strategy"] = self
+        setup_phase
+        # A hook set to nil or false is skipped, as OmniAuth does.
+        validation = OmniAuth.config.request_validation_phase
+        validation.call(env) if validation
         # omniauth_openid_connect builds end_session_uri twice; here it is built once, as it makes a new state.
         with_checked_issuer do
           discover!
           uri = end_session_uri
           uri ? redirect(uri) : call_app!
         end
+      rescue OmniAuth::AuthenticityError => e
+        fail!(:authenticity_error, e)
       end
 
       # The browser logout (OpenID Connect RP-Initiated Logout 1.0, section 2): end_session_endpoint with

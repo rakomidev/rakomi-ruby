@@ -212,7 +212,7 @@ class StrategyTest < Minitest::Test
     assert_failed_with "missing_issuer"
     get "/auth/rakomi/callback", { "code" => "c", "state" => "s" }, "rack.session" => { "omniauth.state" => "s" }
     assert_failed_with "missing_issuer"
-    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    post "/auth/rakomi/logout", {}, "rack.session" => {}
     assert_failed_with "missing_issuer"
     assert_empty @discovered_issuers
   end
@@ -302,7 +302,7 @@ class StrategyTest < Minitest::Test
 
   def test_a_failed_discovery_fails_the_logout
     failing_discovery
-    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    post "/auth/rakomi/logout", {}, "rack.session" => {}
     assert_discovery_failed
   end
 
@@ -758,8 +758,8 @@ class StrategyTest < Minitest::Test
     OmniAuth::Rakomi::DiscoveryCache.clear
   end
 
-  def logout(session)
-    get "/auth/rakomi/logout", {}, "rack.session" => session
+  def logout(session, params = {})
+    post "/auth/rakomi/logout", params, "rack.session" => session
     assert_equal 302, last_response.status
     location = URI(last_response.headers["Location"])
     assert_equal END_SESSION, "#{location.scheme}://#{location.host}#{location.path}"
@@ -806,8 +806,70 @@ class StrategyTest < Minitest::Test
   end
 
   def test_the_logout_passes_through_when_the_issuer_has_no_end_session_endpoint
-    get "/auth/rakomi/logout", {}, "rack.session" => {}
+    post "/auth/rakomi/logout", {}, "rack.session" => {}
     assert_equal 404, last_response.status
+  end
+
+  # OmniAuth's default validation phase: the authenticity token of rack-protection, kept in the session.
+  def with_authenticity_token_check
+    original = OmniAuth.config.request_validation_phase
+    OmniAuth.config.request_validation_phase = OmniAuth::AuthenticityTokenProtection
+    yield
+  ensure
+    OmniAuth.config.request_validation_phase = original
+  end
+
+  # A cross-site page can make the browser send a GET; the logout never acts on one.
+  def test_a_get_to_the_logout_goes_on_to_the_app_and_leaves_the_session_alone
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    session = { "omniauth.rakomi.id_token" => "the.id.token" }
+    get "/auth/rakomi/logout", {}, "rack.session" => session
+
+    assert_equal 404, last_response.status
+    assert_nil last_response.headers["Location"]
+    assert_equal({ "omniauth.rakomi.id_token" => "the.id.token" }, session)
+    assert_empty @discovered_issuers
+  end
+
+  def test_a_post_to_the_logout_without_a_valid_authenticity_token_fails
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    with_authenticity_token_check do
+      [{}, { "authenticity_token" => "forged" }].each do |params|
+        session = { "omniauth.rakomi.id_token" => "the.id.token" }
+        post "/auth/rakomi/logout", params, "rack.session" => session
+
+        assert_equal 302, last_response.status
+        location = URI(last_response.headers["Location"])
+        assert_equal "/auth/failure", location.path
+        assert_equal "authenticity_error", URI.decode_www_form(location.query).to_h["message"]
+        assert_kind_of OmniAuth::AuthenticityError, last_request.env["omniauth.error"]
+        assert_equal "the.id.token", session["omniauth.rakomi.id_token"]
+        refute session.key?("omniauth.rakomi.logout_state")
+      end
+    end
+    assert_empty @discovered_issuers
+  end
+
+  def test_a_post_to_the_logout_with_a_valid_authenticity_token_redirects_to_the_issuer
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { issuer: ISSUER, post_logout_redirect_uri: POST_LOGOUT }
+    with_authenticity_token_check do
+      session = { "omniauth.rakomi.id_token" => "the.id.token" }
+      token = Rack::Protection::AuthenticityToken.token(session)
+      query = logout(session, { "authenticity_token" => token })
+
+      assert_equal %w[client_id id_token_hint post_logout_redirect_uri state], query.keys.sort
+      assert_equal "client-123", query["client_id"]
+      assert_equal "the.id.token", query["id_token_hint"]
+      assert_equal query["state"], session["omniauth.rakomi.logout_state"]
+    end
+  end
+
+  def test_the_logout_runs_the_setup_phase
+    discover_with({ "end_session_endpoint" => END_SESSION })
+    @strategy_options = { setup: ->(env) { env["omniauth.strategy"].options[:issuer] = ISSUER } }
+    # logout() checks the redirect goes to the end_session_endpoint of the issuer the setup phase set.
+    assert_equal %w[client_id state], logout({}).keys.sort
   end
 
   # Faraday stubs for the token and revocation requests (rack-oauth2) and the userinfo request (openid_connect).
