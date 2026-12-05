@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.5
+
+No change; released together with omniauth-rakomi 0.3.5.
+
 ## 0.3.4
 
 Security: no timeout or transport error of the built-in transport keeps a cause that names the host.
