@@ -64,6 +64,16 @@ with no user information, query or fragment; `http` only for `localhost`) the st
 is the first request through it. When you set options in a `setup` phase, a sign-in, callback or logout request
 without a valid issuer fails with the OmniAuth failure message `missing_issuer` or `invalid_issuer`.
 
+### Client authentication
+
+The token request redeems the code with the `redirect_uri` and the PKCE `code_verifier` (S256) of the sign-in
+request, and authenticates the client with HTTP Basic (`client_secret_basic`): `identifier` and `secret`, each
+form-encoded first (RFC 6749, section 2.3.1). A Rakomi issuer accepts Basic on every grant. To send the
+credentials in the body instead (`client_secret_post`), set `client_auth_method: :post` next to `issuer`. The
+strategy uses one method per request, never both; the revocation request of a dropped token answer uses the same
+one. The tests run the sign-in configured as above, with either method, against a token endpoint that applies
+these rules.
+
 ### Redirects from the token and userinfo endpoints
 
 The token request (`rack-oauth2`) and the userinfo request (`openid_connect`) go through Faraday clients built
