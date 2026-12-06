@@ -140,7 +140,7 @@ Every failure is a `Rakomi::Error` with a stable `code`, compared by your code:
 
 | Class | Codes |
 |---|---|
-| `Rakomi::ConfigurationError` | `config/missing_issuer`, `config/invalid_issuer`, `config/missing_client_id`, `config/invalid_option`, `config/missing_pin`, `config/unsupported_operation` |
+| `Rakomi::ConfigurationError` | `config/missing_issuer`, `config/invalid_issuer`, `config/missing_client_id`, `config/invalid_option`, `config/missing_pin`, `config/missing_nonce`, `config/unsupported_operation` |
 | `Rakomi::DiscoveryError` | `discovery/failed`, `discovery/issuer_mismatch`, `discovery/timeout`, `discovery/too_large`, `discovery/invalid_document` |
 | `Rakomi::StateMismatchError` | `state/mismatch` |
 | `Rakomi::OAuthError` | `oauth/<error>` as the server sent it (`oauth/invalid_grant`, `oauth/invalid_client`, `oauth/access_denied`, …; an unknown one as `oauth/server_error`), `oauth/issuer_mismatch`, `oauth/invalid_token_response`, `oauth/network_error`, `oauth/temporarily_unavailable` |
