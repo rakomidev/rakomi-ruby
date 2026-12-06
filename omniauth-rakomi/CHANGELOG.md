@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- README: a section on client authentication. The token request uses HTTP Basic (`client_secret_basic`), or the
+  request body with `client_auth_method: :post`, and always sends the PKCE `code_verifier`.
+- Tests: a sign-in configured as the README shows runs from the sign-in request to `omniauth.auth` against a
+  token endpoint that reads the client authentication and the PKCE verifier as a Rakomi issuer does, with Basic
+  and with `client_auth_method: :post`; an ID token naming any other issuer (the deployment's own, another
+  environment's, the same one with a trailing slash) fails the sign-in.
+
 ## 0.4.1
 
 Sign-out also runs on a DELETE, with the same CSRF check as a POST.
