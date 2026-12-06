@@ -1082,4 +1082,99 @@ class StrategyTest < Minitest::Test
     revoked, = callback_with(->(_key) { [400, { "error" => "invalid_grant" }] })
     assert_empty revoked
   end
+
+  # The token endpoint of a Rakomi issuer, as far as the sign-in needs it: it reads the client authentication the
+  # way the issuer does (RFC 6749, section 2.3: HTTP Basic with each part form-encoded, or client_id and
+  # client_secret in the body, never both; a client_id in the body next to Basic must name the same client) and
+  # redeems the code only with the redirect_uri and the PKCE code_verifier (S256) of the authorization request.
+  # Returns [status, JSON body].
+  def issuer_token_answer(env, authorization, key)
+    form = URI.decode_www_form(env.body).to_h
+    client_id = form["client_id"]
+    client_secret = form["client_secret"]
+    header = env.request_headers["Authorization"].to_s
+    if header.match?(/\Abasic[ \t]+/i)
+      return [400, { "error" => "invalid_request" }] if client_secret || form.key?("client_assertion")
+
+      decoded = Base64.strict_decode64(header.sub(/\Abasic[ \t]+/i, "").strip)
+      basic_id, basic_secret = decoded.split(":", 2).map { |part| URI.decode_www_form_component(part) }
+      return [400, { "error" => "invalid_request" }] if client_id && client_id != basic_id
+
+      client_id = basic_id
+      client_secret = basic_secret
+    end
+    return [401, { "error" => "invalid_client" }] unless client_id == "client-123" && client_secret == "the-secret"
+
+    challenge = Base64.urlsafe_encode64(OpenSSL::Digest::SHA256.digest(form["code_verifier"].to_s), padding: false)
+    unless form["grant_type"] == "authorization_code" && form["code"] == "the-code" &&
+           form["redirect_uri"] == authorization["redirect_uri"] && challenge == authorization["code_challenge"]
+      return [400, { "error" => "invalid_grant" }]
+    end
+
+    [200, answer(id_token_signed_with(key, authorization["nonce"]))]
+  end
+
+  # The README's configuration (issuer, identifier, secret, redirect_uri, nothing else), from the POST to
+  # /auth/rakomi to the user in omniauth.auth. The token request authenticates with HTTP Basic.
+  def test_a_sign_in_configured_as_the_readme_shows_completes
+    sign_in_against_the_issuer({})
+  end
+
+  # The same sign-in with the client credentials in the body of the token request.
+  def test_a_sign_in_with_client_auth_method_post_completes
+    sign_in_against_the_issuer({ client_auth_method: :post })
+  end
+
+  def sign_in_against_the_issuer(extra_options)
+    key = OpenSSL::PKey::RSA.generate(2048)
+    discover_with({ "revocation_endpoint" => REVOCATION },
+                  keys: [JSON::JWK.new(key.public_key).merge("kid" => "k1").to_hash])
+    @strategy_options = { issuer: ISSUER, client_options: CLIENT_OPTIONS.merge(secret: "the-secret") }
+                        .merge(extra_options)
+    session = {}
+    post "/auth/rakomi", {}, "rack.session" => session
+    authorization = URI.decode_www_form(URI(last_response.headers["Location"]).query).to_h
+    assert_equal "S256", authorization["code_challenge_method"]
+
+    token_answers = []
+    revoked = []
+    test = self
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("#{ISSUER}/oauth/token") do |env|
+        status, body = test.issuer_token_answer(env, authorization, key)
+        token_answers << [status, env.request_headers.key?("Authorization")]
+        [status, { "Content-Type" => "application/json" }, JSON.generate(body)]
+      end
+      stub.post(REVOCATION) { |env| (revoked << env.body) && [200, {}, ""] }
+      stub.get("#{ISSUER}/oauth/userinfo") do
+        [200, { "Content-Type" => "application/json" }, JSON.generate("sub" => "u1", "email" => "u1@example.com")]
+      end
+    end
+    with_stubbed_http(stubs) do
+      get "/auth/rakomi/callback", { "code" => "the-code", "state" => authorization["state"] },
+          "rack.session" => session
+    end
+
+    assert_nil last_request.env["omniauth.error"]
+    assert_equal [[200, !extra_options.key?(:client_auth_method)]], token_answers
+    auth = last_request.env["omniauth.auth"]
+    assert_equal "u1", auth["uid"]
+    assert_equal "u1@example.com", auth["info"]["email"]
+    assert_equal "the-access-token", auth["credentials"]["token"]
+    assert_empty revoked
+  end
+
+  # The token answer's ID token must name exactly the configured issuer: one from another issuer of the same
+  # deployment (the platform's, another environment's, the same one with a trailing slash) ends the sign-in.
+  def test_an_id_token_of_another_issuer_fails_the_sign_in
+    [URI(ISSUER).merge("/").to_s.chomp("/"), "#{ISSUER}/staging", "#{ISSUER}/"].each do |other_issuer|
+      revoked, error = callback_with(lambda { |key|
+        claims = { iss: other_issuer, sub: "u1", aud: "client-123", nonce: "n", exp: Time.now.to_i + 60,
+                   iat: Time.now.to_i }
+        [200, answer(JSON::JWT.new(claims).tap { |jwt| jwt.kid = "k1" }.sign(key, :RS256).to_s)]
+      })
+      refute_nil error, other_issuer
+      assert_refresh_token_revoked(revoked)
+    end
+  end
 end
