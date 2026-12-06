@@ -262,14 +262,15 @@ module Rakomi
 
       decoded = verified_jws(token, access_token: true)
       claims = decoded.payload
-      required = %w[sub tenant_id iss aud exp iat jti]
-      required += %w[email sid] unless claims["m2m"] == true
-      require_claims!(claims, required)
+      # iss and aud first: a token without one is a wrong issuer or audience (conformance verify/missing-iss, missing-aud).
       check_issuer!(claims)
       aud = claims["aud"]
       unless aud.is_a?(String) && aud == (audience || PLATFORM_AUDIENCE)
         raise token_error("the token is not for this audience", "token/invalid_audience")
       end
+      required = %w[sub tenant_id exp iat jti]
+      required += %w[email sid] unless claims["m2m"] == true
+      require_claims!(claims, required)
 
       check_times!(claims)
       check_access_token_age!(claims)
@@ -435,7 +436,6 @@ module Rakomi
 
     def verify_id_token(id_token, nonce:)
       claims = verified_jws(id_token, access_token: false).payload
-      require_claims!(claims, %w[sub iss aud exp iat])
       check_issuer!(claims)
       aud = claims["aud"]
       audience_ok = if aud.is_a?(Array)
@@ -444,6 +444,7 @@ module Rakomi
                       aud == @client_id
                     end
       raise token_error("the ID token is not for this client", "token/invalid_audience") unless audience_ok
+      require_claims!(claims, %w[sub exp iat])
 
       check_times!(claims)
       if nonce

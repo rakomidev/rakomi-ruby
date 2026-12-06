@@ -10,6 +10,8 @@ The full sign-in flow: `Rakomi::Client`.
   (rotation required, one request for concurrent calls with the same token, one immediate retry of a lost answer,
   `auth/refresh_outcome_unknown`), `revoke_token` (RFC 7009), `build_end_session_url` and `verify_access_token`
   (RS256, PS256, ES256; the key's own algorithm; exact `iss`; `aud`; `typ` `at+jwt`).
+- A token without `iss` fails as `token/invalid_issuer` and one without `aud` as `token/invalid_audience`; other
+  missing claims stay `token/missing_claims`.
 - Client authentication `client_secret_basic` (both parts form-encoded, RFC 6749 section 2.3.1),
   `client_secret_post`, or none for a public client; one method per request, the same on the token and revocation
   endpoints.

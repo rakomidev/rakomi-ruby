@@ -1,6 +1,5 @@
 {
   "version": "1",
-  "generated_from": "805da7834783885a3fe45349bee6965f0e393e9d",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -157,10 +156,14 @@
     "verify/key-type-differs-from-alg.json",
     "verify/key-without-alg.json",
     "verify/m2m-without-email-and-sid.json",
+    "verify/missing-aud.json",
     "verify/missing-exp.json",
+    "verify/missing-iat.json",
+    "verify/missing-iss.json",
     "verify/missing-jti.json",
     "verify/missing-kid.json",
     "verify/missing-rkm-env.json",
+    "verify/missing-sub.json",
     "verify/missing-tenant-id.json",
     "verify/mode-a-platform-audience.json",
     "verify/mode-b-platform-audience.json",
