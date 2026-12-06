@@ -93,5 +93,10 @@ jobs:
             echo "release ${TAG} already exists"
             exit 0
           fi
-          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
+          # A prerelease version by RubyGems' own rule (a letter in it, e.g. 1.2.3.pre.1) is a GitHub prerelease.
+          PRERELEASE=()
+          if [ "$(ruby -e 'print Gem::Version.new(ARGV[0]).prerelease?' "${TAG#v}")" = "true" ]; then
+            PRERELEASE=(--prerelease)
+          fi
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" "${PRERELEASE[@]}" \
             --notes "Published to RubyGems: rakomi and omniauth-rakomi ${TAG#v}."
