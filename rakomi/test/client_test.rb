@@ -86,6 +86,34 @@ class ClientTest < Minitest::Test
     assert_equal 1, server.counts[TOKEN_URL]
   end
 
+  def test_concurrent_refreshes_share_an_unexpected_error
+    gate = Queue.new
+    server = Server.new(fixture) { |_form| tokens("rt-2") }
+    c = client(server)
+    c.discover
+    c.define_singleton_method(:refresh_once) do |_token, _scope|
+      gate.pop
+      raise ArgumentError, "unexpected"
+    end
+    threads = Array.new(3) { Thread.new { c.refresh_token("rt-1") rescue $! } } # rubocop:disable Style/RescueModifier
+    sleep 0.05 until threads.count { |t| t.status == "sleep" } == 3
+    gate << :go
+    assert_equal [ArgumentError], threads.map { |t| t.value.class }.uniq
+  end
+
+  def test_exchange_code_refuses_a_missing_nonce_before_any_request
+    server = Server.new(fixture) { |_form| raise "the token endpoint must not be called" }
+    c = client(server)
+    c.discover
+    [nil, "", 42].each do |nonce|
+      error = assert_raises(Rakomi::ConfigurationError) do
+        c.exchange_code("code-1", code_verifier: "verifier-1", redirect_uri: "https://app.test/cb", nonce: nonce)
+      end
+      assert_equal "config/missing_nonce", error.code
+    end
+    assert_equal 0, server.counts[TOKEN_URL]
+  end
+
   def test_different_tokens_refresh_in_parallel
     arrived = Queue.new
     release = Queue.new

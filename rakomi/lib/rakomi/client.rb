@@ -183,9 +183,13 @@ module Rakomi
     end
 
     # Exchanges an authorization code at the token endpoint and verifies the ID token of the answer with the nonce
-    # stored for this sign-in. Returns a Rakomi::TokenSet.
+    # stored for this sign-in. Returns a Rakomi::TokenSet. A nonce that is not a non-empty String is refused before
+    # any request (Rakomi::ConfigurationError config/missing_nonce): without it the ID token's nonce goes unchecked.
     def exchange_code(code, code_verifier:, redirect_uri:, nonce:)
       require_client_id!
+      unless nonce.is_a?(String) && !nonce.empty?
+        raise ConfigurationError.new("exchange_code needs the nonce stored for this sign-in", code: "config/missing_nonce")
+      end
       form = { "grant_type" => "authorization_code", "code" => code, "redirect_uri" => redirect_uri,
                "code_verifier" => code_verifier }
       response = token_request(form)
@@ -206,7 +210,7 @@ module Rakomi
 
       begin
         flight.value = refresh_once(refresh_token, scope)
-      rescue Error => e
+      rescue StandardError => e
         flight.error = e
         raise
       ensure

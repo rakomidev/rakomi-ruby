@@ -4,6 +4,7 @@
 
 The strategy delegates every OAuth step to `Rakomi::Client` of the rakomi gem.
 
+- A callback whose stored sign-in request has no nonce fails as `csrf_detected`, before the code exchange.
 - Breaking: the strategy is built on `omniauth` directly and no longer depends on `omniauth_openid_connect`; its
   options (`client_options`, `discovery`, `response_type`, `pkce`, `client_auth_method: :post`, …) are gone. Set
   `client_id`, `client_secret` and `client_auth_method` (`"client_secret_basic"` or `"client_secret_post"`) next to

@@ -191,6 +191,14 @@ class StrategyTest < Minitest::Test
     assert_empty(@issuer.requests.select { |r| r[:url].end_with?("/oauth/token") })
   end
 
+  def test_a_stored_sign_in_request_without_nonce_fails_as_csrf
+    location = sign_in
+    @session["omniauth.rakomi.authorize"].delete("nonce")
+    callback_with(location)
+    assert_equal "csrf_detected", failure
+    assert_empty(@issuer.requests.select { |r| r[:url].end_with?("/oauth/token") })
+  end
+
   def test_a_callback_without_iss_fails
     location = sign_in
     query = URI.decode_www_form(location.query).to_h

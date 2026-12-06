@@ -138,7 +138,7 @@ module OmniAuth
       # values of the sign-in request are taken out of the session, so a callback is used once.
       def callback_phase
         stored = session.delete(authorize_session_key)
-        unless stored.is_a?(Hash) && stored["state"].is_a?(String)
+        unless stored.is_a?(Hash) && stored["state"].is_a?(String) && stored["nonce"].is_a?(String) && !stored["nonce"].empty?
           return fail!(:csrf_detected, CallbackError.new(:csrf_detected, "no sign-in request is stored in the session"))
         end
 
