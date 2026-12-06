@@ -7,9 +7,10 @@ Gem::Specification.new do |spec|
   spec.version = Rakomi::VERSION
   spec.authors = ["CRE8EVE Sp. z o.o."]
   spec.email = ["security@rakomi.com"]
-  spec.summary = "Ruby client for Rakomi: RFC 8414 and OpenID Connect discovery of a Rakomi issuer."
-  spec.description = "Fetches and checks the authorization server metadata (RFC 8414 or OpenID Connect discovery) " \
-                     "and the JSON Web Key Set of a Rakomi issuer over HTTPS, using only the Ruby standard library."
+  spec.summary = "Ruby client for Rakomi: OAuth 2.1 and OpenID Connect sign-in, tokens and token verification."
+  spec.description = "Signs users in with a Rakomi issuer (authorization code flow with PKCE), exchanges and " \
+                     "refreshes tokens, revokes them, builds the logout URL and verifies access tokens, using only " \
+                     "the Ruby standard library."
   spec.homepage = "https://rakomi.com"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.1"

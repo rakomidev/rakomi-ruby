@@ -1,20 +1,14 @@
 # frozen_string_literal: true
 
 require_relative "rakomi/version"
+require_relative "rakomi/errors"
 
 # Ruby client for Rakomi.
 module Rakomi
-  class Error < StandardError; end
-
-  # The issuer passed in is missing or is not a valid issuer identifier. Raised before any network call.
-  class ConfigurationError < Error; end
-
-  # The discovery document or the JWKS the issuer serves failed a check, could not be fetched, or discovery ran
-  # out of time.
-  class DiscoveryError < Error; end
-
   # Discovery used up its time. Raised as Rakomi::DiscoveryError; never moves on to the next discovery URL.
-  class DeadlineExceeded < DiscoveryError; end
+  class DeadlineExceeded < DiscoveryError
+    DEFAULT_CODE = "discovery/timeout"
+  end
   private_constant :DeadlineExceeded
 
   # Fetches the issuer's RFC 8414 metadata (or, when that cannot be fetched or is not a JSON object, its OpenID
@@ -63,3 +57,7 @@ end
 
 require_relative "rakomi/http_client"
 require_relative "rakomi/discovery"
+require_relative "rakomi/redirect_uri"
+require_relative "rakomi/transport"
+require_relative "rakomi/jwt"
+require_relative "rakomi/client"
