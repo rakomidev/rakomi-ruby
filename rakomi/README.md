@@ -1,7 +1,8 @@
 # rakomi
 
-Ruby client for [Rakomi](https://rakomi.com). Version 0.3.4 does one thing: discovery of a Rakomi issuer's
-metadata (RFC 8414 or OpenID Connect) and keys. It uses only the Ruby standard library (`net/http`, `json`).
+Ruby client for [Rakomi](https://rakomi.com): sign users in with the authorization code flow and PKCE, exchange and
+refresh tokens, revoke them, build the logout URL, and verify access tokens in your API. It uses only the Ruby
+standard library (`net/http`, `openssl`, `json`).
 
 ## Install
 
@@ -9,80 +10,186 @@ metadata (RFC 8414 or OpenID Connect) and keys. It uses only the Ruby standard l
 gem install rakomi
 ```
 
-## Use
+## Configure a client
 
 ```ruby
 require "rakomi"
 
-# The issuer of the environment whose tokens you accept: the exact `iss` value they carry,
-# e.g. https://api.rakomi.com/t/tn_...
-discovery = Rakomi.discover(ENV.fetch("RAKOMI_ISSUER"))
-discovery.issuer                 # => the issuer you passed in
-discovery.authorization_endpoint
-discovery.token_endpoint
-discovery.userinfo_endpoint
-discovery.jwks_uri
-discovery.keys                   # the keys of the issuer's JWKS, as hashes
-discovery.configuration          # the whole discovery document
+client = Rakomi::Client.new(
+  issuer: ENV.fetch("RAKOMI_ISSUER"),           # e.g. https://api.rakomi.com/t/tn_...
+  client_id: ENV.fetch("RAKOMI_CLIENT_ID"),
+  client_secret: ENV.fetch("RAKOMI_CLIENT_SECRET") # omit for a public client
+)
 ```
 
-`Rakomi.discover(issuer, timeout: 10)` reads the issuer's OAuth 2.0 Authorization Server Metadata (RFC 8414,
-`https://host/.well-known/oauth-authorization-server/t/tn_...` for the issuer `https://host/t/tn_...`) and, when
-that cannot be fetched or is not a JSON object, its OpenID Connect discovery document
-(`https://host/t/tn_.../.well-known/openid-configuration`). Then it fetches the JWKS at the document's `jwks_uri`.
-A document that is a JSON object must pass the checks below; otherwise discovery stops without trying the next URL.
-`timeout` is the time in seconds the whole call may take, every request included.
+Build one client per issuer and OAuth client and share it: it is safe to use from many threads, and it keeps the
+issuer's discovery document for 5 minutes and its keys for the `max-age` the issuer sends (at most 1 hour).
 
-`issuer` has no default. Every environment of a Rakomi tenant is its own issuer with its own keys, and only
-you know which one your application trusts. It raises `Rakomi::ConfigurationError`, before any request, when
-the issuer is `nil`, blank, not a string, not an `https` URL, or carries user information, a query or a
-fragment, or when `timeout` is not a positive number. Plain `http` is accepted only when the issuer's host is
-written as `localhost`, `127.0.0.1` or `[::1]`, for local development (`localhost.` or another spelling of the
-IPv6 loopback address is refused).
+| Option | Default | |
+|---|---|---|
+| `issuer` | none, required | The exact `iss` of the environment whose users sign in or whose tokens you accept. An `https` URL without user information, query or fragment; plain `http` only for `localhost`, `127.0.0.1` or `[::1]`. It is compared byte for byte, never normalised: a trailing slash or an upper-case host is another issuer. |
+| `client_id` | none | Needed by every operation except `discover` and `verify_access_token`. |
+| `client_secret` | none | A confidential client. Without it the client is public and sends `client_id` in the body. |
+| `client_auth_method` | `"client_secret_basic"` | Or `"client_secret_post"`. Both need a secret. |
+| `http` | built-in | Your own transport, see below. |
+| `clock` | system clock | A callable returning the current time in seconds. |
+| `clock_tolerance` | `30` | Seconds of clock skew accepted on `exp`, `nbf` and `iat`, kept within 0 to 120. |
+| `logger` | `Kernel#warn` | Receives `warn` when a refresh token could not be revoked (see "Dropped answers"). |
 
-It raises `Rakomi::DiscoveryError` when:
+A missing or invalid option raises `Rakomi::ConfigurationError` when the client is built, before any request.
 
-- neither discovery URL answers HTTP 200 (redirects are not followed) with a JSON object of at most 1 MiB in
-  valid UTF-8, or the JWKS response does not;
-- a document that starts as a JSON object (`{` after any whitespace) nests arrays and objects more than 100
-  deep, or holds in a string a `\u` escape of a surrogate that is not half of a pair (`\ud800` alone); this is
-  checked before parsing, so discovery stops even when the rest is not valid JSON. A document that is not a JSON
-  object (an array, deep or holding such an escape, included) or not valid UTF-8 moves on to the next URL. A member
-  name `"\u0000"` is read like any other;
-- the document names an issuer other than exactly the one passed in (a trailing slash counts); this is
-  checked first;
-- the document lacks `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` or
-  `response_types_supported`, or an OpenID Connect document lacks `subject_types_supported` or
-  `id_token_signing_alg_values_supported` (an empty string or an empty list counts as missing);
-- a field has the wrong type: `jwks_uri` and every `*_endpoint` field must be a string, and
-  `response_types_supported`, `subject_types_supported`, `id_token_signing_alg_values_supported`,
-  `scopes_supported`, `grant_types_supported`, `response_modes_supported`,
-  `token_endpoint_auth_methods_supported`, `code_challenge_methods_supported` and `claims_supported` lists of
-  strings;
-- `jwks_uri` or any `*_endpoint` URL is not `https`, or carries user information; `http` is accepted only when
-  both the issuer and that URL are on `localhost`, `127.0.0.1` or `[::1]`;
-- the JWKS has no keys;
-- the time is up.
+## Sign a user in
 
-Both errors are subclasses of `Rakomi::Error`. Their messages never echo a URL read from a document (they name
-the field), show an issuer or request URL without user information and cut to 80 characters, and write every
-control, format (bidi included), line or paragraph separator character and every byte that is not valid UTF-8
-of a text from the document or the issuer as an escape (`\u202E`, `\xFF`).
+```ruby
+# 1. Sign-in request: redirect the browser, keep the three values on the server side.
+request = client.build_authorization_request(redirect_uri: "https://app.example.com/callback")
+session[:rakomi] = { state: request.state, nonce: request.nonce, code_verifier: request.code_verifier }
+redirect_to request.url, allow_other_host: true
 
-### Your own transport
+# 2. Callback: check it, then exchange the code.
+stored = session.delete(:rakomi)
+code = client.validate_callback(request.query_parameters, expected_state: stored[:state])
+tokens = client.exchange_code(code, code_verifier: stored[:code_verifier],
+                                    redirect_uri: "https://app.example.com/callback", nonce: stored[:nonce])
+tokens.id_token_claims["sub"] # the user
+tokens.access_token
+tokens.refresh_token
+```
 
-`Rakomi.discover(issuer, http: transport)` replaces the built-in `net/http` transport. `transport.get(uri)` gets a
-`URI` and returns `[status, body]`, an `Integer` status and a `String` body. It must not follow redirects
-(return the 3xx as it is), must verify TLS certificates, must raise `Rakomi::DiscoveryError` when the request
-fails (any other `StandardError` counts as a failed request too), and should stop reading a body larger than
-1 MiB; discovery refuses a larger body anyway. The text of an error your transport raises is never shown, since
-it may quote the URL or its host: the error message of discovery names only the error's class (`request failed:
-Rakomi::DiscoveryError`), and your error is not kept as its `cause`. Every `get`
-runs in its own thread under the deadline of the call: when the time is up, discovery kills that thread and
-raises `Rakomi::DiscoveryError`.
+`build_authorization_request(redirect_uri:, scope: "openid profile email", extra: {})` returns `url`, `state`,
+`nonce` and `code_verifier`. The verifier, state and nonce are 32 random bytes each from `SecureRandom`; the
+challenge is always S256. `extra` may set `prompt`, `login_hint`, `resource`, `ui_locales`, `max_age` and
+`acr_values`, nothing else. `redirect_uri` must have a shape a Rakomi client can register: `https`; `http` only on
+`127.0.0.1`, `[::1]` or `localhost`; or a reverse-DNS private-use scheme such as `com.example.app:/callback`; never a
+fragment or a `*`.
 
-TLS certificates are verified. This gem does not verify tokens; for signing users in to a Rack or Rails
-app, see [`omniauth-rakomi`](../omniauth-rakomi/).
+`validate_callback(query, expected_state:)` takes the callback's parameters (a Hash or the query string) and returns
+the code. It compares `state` in constant time, then `iss`: a Rakomi issuer advertises RFC 9207
+(`authorization_response_iss_parameter_supported`) in its discovery document, so a callback without `iss`, or with
+any other value, is refused (`oauth/issuer_mismatch`); an `iss` that is present is always compared. An `error`
+parameter raises `Rakomi::OAuthError` with the code `oauth/<error>`, for example `oauth/access_denied`.
+
+`exchange_code` verifies the ID token of the answer: its signature with the issuer's keys, `iss`, `aud` (your
+`client_id`; a list must contain it and `azp` must be it), `exp`, `iat` and the `nonce` you stored.
+
+## Refresh tokens
+
+```ruby
+tokens = client.refresh_token(stored_refresh_token)
+save(tokens.refresh_token) # first
+use(tokens.access_token)   # then
+```
+
+Rakomi rotates the refresh token on every use. **Store the new refresh token before you use the new access
+token**; the old one is spent. An answer without a new refresh token is an error (`oauth/invalid_token_response`).
+
+- Concurrent `refresh_token` calls with the same token on one client send one request and all get its result.
+- When the answer is lost (no response, or a 5xx other than 503 and 521 to 523, arriving within 8 seconds), the
+  request is sent once more at once; the server hands a rotation whose answer was lost to an identical retry. If
+  that retry does not settle it, the call raises `Rakomi::RefreshOutcomeUnknownError`
+  (`auth/refresh_outcome_unknown`): end the session and sign the user in again. Never present that refresh token
+  again.
+- A 503, 521 to 523, 429 or 408 raises `oauth/temporarily_unavailable` with `retry_after_seconds` (from
+  `Retry-After`, at most 120). The token was not used; try again later.
+- `invalid_grant` means the refresh token is no longer valid: sign the user in again.
+
+## Revoke and sign out
+
+```ruby
+client.revoke_token(tokens.refresh_token)                        # RFC 7009; true, for an unknown token too
+logout = client.build_end_session_url(id_token_hint: tokens.id_token,
+                                      post_logout_redirect_uri: "https://app.example.com/bye")
+session[:logout_state] = logout.state
+redirect_to logout.url, allow_other_host: true
+```
+
+`build_end_session_url` sends no request. It returns the issuer's `end_session_endpoint` with `client_id`,
+`id_token_hint` and `post_logout_redirect_uri` when given, `ui_locales` when given, and a new `state`, which you
+compare with the one returned to `post_logout_redirect_uri`. An issuer without a revocation or end-session endpoint
+raises `config/unsupported_operation`.
+
+### Dropped answers
+
+When a token answer cannot be used (no access token, an unknown `token_type`, an `expires_in` that is not an
+integer, a refresh without a new refresh token, or an ID token that fails verification), the client revokes the
+refresh token that answer carried before it raises, so the session it started does not outlive the error. A failed
+revocation is logged without the token and does not change the error.
+
+## Verify access tokens in your API
+
+```ruby
+claims = client.verify_access_token(bearer_token, audience: "https://api.example.com")
+claims["sub"]
+claims["tenant_id"]
+```
+
+- `audience:` the resource your API is known as; `aud` must be exactly that string.
+- Without `audience:`, `aud` must be the Rakomi platform audience and `required_tenant_id:` is mandatory.
+- `required_client_id:` also pins the client the token was issued to.
+
+Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The key is chosen by `kid` from the
+issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
+a header naming another one is refused. It checks `typ` (`at+jwt`), `iss` exactly, `aud`, `exp`, `nbf`, `iat` (at
+most 3660 seconds old), the required claims (`sub`, `tenant_id`, `iss`, `aud`, `exp`, `iat`, `jti`, plus `email` and
+`sid` for a user token), `rkm_env`, and the issuer's `revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are
+refused by this method. Failures raise `Rakomi::TokenError`.
+
+## Errors
+
+Every failure is a `Rakomi::Error` with a stable `code`, compared by your code:
+
+| Class | Codes |
+|---|---|
+| `Rakomi::ConfigurationError` | `config/missing_issuer`, `config/invalid_issuer`, `config/missing_client_id`, `config/invalid_option`, `config/missing_pin`, `config/unsupported_operation` |
+| `Rakomi::DiscoveryError` | `discovery/failed`, `discovery/issuer_mismatch`, `discovery/timeout`, `discovery/too_large`, `discovery/invalid_document` |
+| `Rakomi::StateMismatchError` | `state/mismatch` |
+| `Rakomi::OAuthError` | `oauth/<error>` as the server sent it (`oauth/invalid_grant`, `oauth/invalid_client`, `oauth/access_denied`, …; an unknown one as `oauth/server_error`), `oauth/issuer_mismatch`, `oauth/invalid_token_response`, `oauth/network_error`, `oauth/temporarily_unavailable` |
+| `Rakomi::RefreshOutcomeUnknownError` | `auth/refresh_outcome_unknown` |
+| `Rakomi::TokenError` | `token/malformed`, `token/invalid_algorithm`, `token/invalid_signature`, `token/invalid_issuer`, `token/invalid_audience`, `token/invalid_type`, `token/expired`, `token/not_yet_valid`, `token/missing_claims`, `token/revoked`, `token/tenant_mismatch`, `token/client_mismatch`, `token/invalid_nonce`, `token/invalid_dpop_proof`, `jwks/fetch_failed`, `jwks/no_matching_key`, `auth/environment_mismatch` |
+
+When the server answered, the error also has `status`, `error`, `error_description`, `request_id` and
+`retry_after_seconds`. Messages never contain the client secret, a code, a PKCE verifier or a token.
+
+## Your own transport
+
+`Rakomi::Client.new(..., http: transport)` replaces the built-in `net/http` transport. `transport.call(method, url,
+headers, body)` gets `"GET"` or `"POST"`, a URL string, a Hash of headers and a String body (or `nil`), and returns a
+`Rakomi::Response` (`status`, `headers` with lower-case names, `body`), or raises any `StandardError` when no answer
+arrives. It must verify TLS certificates and must not follow redirects: a followed redirect would send the code, the
+verifier or a token to another host. The built-in transport allows 5 seconds to connect and 10 seconds for each
+read or write, reads at most 1 MiB, and accepts `https` only (plain `http` only on `localhost`, `127.0.0.1`,
+`[::1]`).
+
+## Discovery
+
+`client.discover` (and `Rakomi.discover(issuer, timeout: 10, http: nil)`) reads the issuer's OAuth 2.0 Authorization
+Server Metadata (RFC 8414, `https://host/.well-known/oauth-authorization-server/t/tn_...` for the issuer
+`https://host/t/tn_...`) and, when that cannot be fetched or is not a JSON object, its OpenID Connect discovery
+document (`https://host/t/tn_.../.well-known/openid-configuration`), then the key set at `jwks_uri`. `timeout` bounds
+the whole call. A document that is a JSON object must pass these checks, or discovery stops without trying the next
+URL:
+
+- it names exactly the issuer passed in (checked first; `discovery/issuer_mismatch`);
+- it has `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` and `response_types_supported`, and an
+  OpenID Connect document also `subject_types_supported` and `id_token_signing_alg_values_supported`;
+- `jwks_uri` and every `*_endpoint` is an `https` URL without user information (`http` only when both the issuer and
+  that URL are on a loopback host), and the list fields are lists of strings;
+- it is at most 1 MiB of valid UTF-8 JSON, nested at most 100 deep, without an unpaired surrogate escape;
+- the key set has keys.
+
+Redirects are not followed. Error messages never echo a URL read from a document, show an issuer without user
+information and cut to 80 characters, and escape control and format characters.
+
+`Rakomi.discover`'s own `http:` transport answers `get(uri)` with `[status, body]` or `[status, body, headers]`,
+raises any `StandardError` when the request fails (its text is never shown and it is not kept as the cause), and runs
+in a thread that discovery kills when the time is up.
+
+## Conformance
+
+The tests run the shared conformance vectors of the Rakomi server-side SDKs (`conformance/v1` at the root of the
+repository) against this client, together with tests of its own.
+
+For signing users in to a Rack or Rails app, see [`omniauth-rakomi`](../omniauth-rakomi/).
 
 ## License
 

@@ -1,14 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- README: a section on client authentication. The token request uses HTTP Basic (`client_secret_basic`), or the
-  request body with `client_auth_method: :post`, and always sends the PKCE `code_verifier`.
-- Tests: a sign-in configured as the README shows runs from the sign-in request to `omniauth.auth` against a
-  token endpoint that reads the client authentication and the PKCE verifier as a Rakomi issuer does, with Basic
-  and with `client_auth_method: :post`; an ID token naming any other issuer (the deployment's own, another
-  environment's, the same one with a trailing slash) fails the sign-in.
+The strategy delegates every OAuth step to `Rakomi::Client` of the rakomi gem.
 
+- Breaking: the strategy is built on `omniauth` directly and no longer depends on `omniauth_openid_connect`; its
+  options (`client_options`, `discovery`, `response_type`, `pkce`, `client_auth_method: :post`, …) are gone. Set
+  `client_id`, `client_secret` and `client_auth_method` (`"client_secret_basic"` or `"client_secret_post"`) next to
+  `issuer`; `redirect_uri` defaults to `full_host` and the callback path.
+- Breaking: the callback refuses a response without `iss` (RFC 9207, advertised by the issuer) and compares `state`
+  and the ID token's `nonce` in constant time. Failure messages are the error codes of the rakomi gem with `_` for
+  `/` (`oauth_access_denied`, `token_invalid_nonce`, …), `csrf_detected` for a state mismatch and
+  `missing_id_token`.
+- Breaking: no userinfo request; `info` comes from the verified ID token.
+- Breaking: `OmniAuth::Rakomi::DiscoveryCache`, `DiscoveredConfig` and `TokenClient` are gone; clients are kept in
+  `OmniAuth::Rakomi::Clients`, and each keeps its issuer's discovery.
+- A sign-in request passes `prompt`, `login_hint`, `ui_locales`, `max_age` and `acr_values` on to the authorization
+  request; `authorize_params` sets extra parameters for every request.
+- Sign-out keeps its rules: a POST or DELETE that passes the CSRF check, `client_id`, `post_logout_redirect_uri`, a
+  new `state`, and `id_token_hint` from the session.
 ## 0.4.1
 
 Sign-out also runs on a DELETE, with the same CSRF check as a POST.
