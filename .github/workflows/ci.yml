@@ -41,5 +41,11 @@ jobs:
       - name: Test
         run: bundle exec rake test
 
+      # The shared conformance vectors (conformance/v1, never edited here): every file of the manifest must name an
+      # operation the runner knows and pass. `rake test` runs them too; this step names them in the job log.
+      - name: Conformance vectors
+        if: matrix.gem == 'rakomi'
+        run: bundle exec ruby -Ilib -Itest test/conformance_test.rb
+
       - name: Build the gem
         run: gem build "${{ matrix.gem }}.gemspec"

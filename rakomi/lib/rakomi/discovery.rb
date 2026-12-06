@@ -6,7 +6,7 @@ require "uri"
 
 module Rakomi
   # The OpenID Provider metadata of an issuer and the JSON Web Key Set it publishes.
-  Discovery = Struct.new(:configuration, :jwks, keyword_init: true) do
+  Discovery = Struct.new(:configuration, :jwks, :jwks_max_age, keyword_init: true) do
     def issuer
       configuration.fetch("issuer")
     end
@@ -29,6 +29,22 @@ module Rakomi
 
     def revocation_endpoint
       configuration["revocation_endpoint"]
+    end
+
+    # True when the issuer sends `iss` with every authorization response (RFC 9207).
+    def authorization_response_iss_parameter_supported
+      configuration["authorization_response_iss_parameter_supported"] == true
+    end
+
+    def code_challenge_methods_supported
+      configuration["code_challenge_methods_supported"]
+    end
+
+    # The positive integer the issuer's key set names as `revocation_epoch`, or nil: tokens issued before it, once
+    # it is in the past, are revoked.
+    def revocation_epoch
+      epoch = jwks["revocation_epoch"]
+      epoch.is_a?(Integer) && epoch.positive? ? epoch : nil
     end
 
     def jwks_uri
@@ -157,7 +173,9 @@ module Rakomi
 
     # A JSON object was received but cannot be read (nested too deep, or a string with an unpaired surrogate
     # escape): like a document that fails a check, it stops discovery.
-    class Unreadable < DiscoveryError; end
+    class Unreadable < DiscoveryError
+      DEFAULT_CODE = "discovery/invalid_document"
+    end
     private_constant :Unreadable
 
     # JSON whitespace (RFC 8259, section 2) before the first value.
@@ -181,24 +199,24 @@ module Rakomi
 
     # Checks the issuer passed in by the caller and returns it parsed. Raises Rakomi::ConfigurationError.
     def issuer_uri(issuer)
-      raise ConfigurationError, MISSING_ISSUER if issuer.nil?
-      raise ConfigurationError, "issuer must be a string" unless issuer.is_a?(String)
+      raise ConfigurationError.new(MISSING_ISSUER, code: "config/missing_issuer") if issuer.nil?
+      raise ConfigurationError.new("issuer must be a string", code: "config/invalid_issuer") unless issuer.is_a?(String)
       # Every check below reads the same text: the issuer as UTF-8, whatever encoding it was passed in.
       text = issuer.dup.force_encoding(Encoding::UTF_8)
       unless issuer.encoding.ascii_compatible? && text.valid_encoding?
-        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(issuer)}"
+        raise ConfigurationError.new("issuer is not a valid URL: #{URLCheck.show(issuer)}", code: "config/invalid_issuer")
       end
-      raise ConfigurationError, MISSING_ISSUER if text.strip.empty?
+      raise ConfigurationError.new(MISSING_ISSUER, code: "config/missing_issuer") if text.strip.empty?
       if text.match?(/[[:space:][:cntrl:]]/)
-        raise ConfigurationError, "issuer is not a valid URL: #{URLCheck.show(text)}"
+        raise ConfigurationError.new("issuer is not a valid URL: #{URLCheck.show(text)}", code: "config/invalid_issuer")
       end
-      raise ConfigurationError, "issuer must not carry user information" if URLCheck.userinfo?(text)
-      raise ConfigurationError, "issuer must not carry a query or fragment" if text.match?(/[?#]/)
+      raise ConfigurationError.new("issuer must not carry user information", code: "config/invalid_issuer") if URLCheck.userinfo?(text)
+      raise ConfigurationError.new("issuer must not carry a query or fragment", code: "config/invalid_issuer") if text.match?(/[?#]/)
 
       scheme, host = URLCheck.parse(text)
-      raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}" unless scheme
+      raise ConfigurationError.new("issuer #{NOT_HTTPS}: #{URLCheck.show(text)}", code: "config/invalid_issuer") unless scheme
       if scheme == "http" && !URLCheck.loopback?(host)
-        raise ConfigurationError, "issuer #{NOT_HTTPS}: #{URLCheck.show(text)}"
+        raise ConfigurationError.new("issuer #{NOT_HTTPS}: #{URLCheck.show(text)}", code: "config/invalid_issuer")
       end
 
       URI.parse(text)
@@ -230,17 +248,19 @@ module Rakomi
       deadline.check!
       raise last_error || DiscoveryError.new("no discovery document found for #{URLCheck.show(issuer)}") unless configuration
 
-      jwks = fetch_jwks(http, deadline, configuration["jwks_uri"])
+      jwks, max_age = fetch_jwks(http, deadline, configuration["jwks_uri"])
 
-      Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks)).freeze
+      Discovery.new(configuration: deep_freeze(configuration), jwks: deep_freeze(jwks), jwks_max_age: max_age).freeze
     end
 
     # Fetches and checks the JWKS. A JWKS failure stops discovery; once the time is up, the failure is not
-    # reported: the time running out is.
+    # reported: the time running out is. Returns the key set and the max-age of its Cache-Control header (nil when
+    # it has none).
     def fetch_jwks(http, deadline, jwks_uri)
-      jwks = fetch_json(http, deadline, URI.parse(jwks_uri), "jwks")
+      headers = {}
+      jwks = fetch_json(http, deadline, URI.parse(jwks_uri), "jwks", headers)
       check_jwks(jwks)
-      jwks
+      [jwks, max_age(headers["cache-control"])]
     rescue DeadlineExceeded
       raise
     rescue DiscoveryError
@@ -250,6 +270,14 @@ module Rakomi
 
     # Freezes a parsed JSON value and everything in it, so that a Discovery shared between threads (a cache of
     # them, for one) cannot be changed through any of its parts.
+    # The max-age directive of a Cache-Control value, in seconds, or nil.
+    def max_age(cache_control)
+      return nil unless cache_control.is_a?(String)
+
+      match = cache_control.match(/(?:\A|[,\s])max-age=(\d{1,10})(?:\z|[,\s;])/i)
+      match && match[1].to_i
+    end
+
     def deep_freeze(value)
       case value
       when Hash then value.each { |key, member| deep_freeze(key) && deep_freeze(member) }
@@ -275,40 +303,45 @@ module Rakomi
     # that starts as an object ("{" after whitespace) and, scanned before it is parsed (valid JSON or not), nests
     # deeper than MAX_DEPTH or holds an unpaired surrogate escape is Unreadable (discovery stops). A comment is
     # not valid JSON. An object with any member name, "\u0000" included, is read like any other.
-    def fetch_json(http, deadline, uri, what)
-      status, body = request(http, deadline, uri, what)
+    # The response headers are merged into `headers` (names in lower case) when it is given.
+    def fetch_json(http, deadline, uri, what, headers = nil)
+      status, body, received = request(http, deadline, uri, what)
+      headers&.merge!(received)
       raise NotFound, "#{what} answered HTTP 404" if status == 404
       raise DiscoveryError, "#{what} answered HTTP #{status}" unless status == 200
       if body.bytesize > HTTPClient::MAX_BODY_BYTES
-        raise DiscoveryError, "#{what} exceeds #{HTTPClient::MAX_BODY_BYTES} bytes"
+        raise DiscoveryError.new("#{what} exceeds #{HTTPClient::MAX_BODY_BYTES} bytes", code: "discovery/too_large")
       end
 
       text = body.dup.force_encoding(Encoding::UTF_8)
-      raise DiscoveryError, "#{what} is not valid UTF-8" unless text.valid_encoding?
+      raise DiscoveryError.new("#{what} is not valid UTF-8", code: "discovery/invalid_document") unless text.valid_encoding?
 
       case prescan(text, object: text.match?(OBJECT_START))
       when :too_deep then raise Unreadable, "#{what} is nested too deep"
       when :unpaired_surrogate then raise Unreadable, "#{what} holds an unpaired surrogate escape"
-      when :comment then raise DiscoveryError, "#{what} is not valid JSON"
+      when :comment then raise DiscoveryError.new("#{what} is not valid JSON", code: "discovery/invalid_document")
       end
 
       document = begin
         JSON.parse(text, max_nesting: MAX_DEPTH)
       rescue JSON::ParserError, EncodingError
-        raise DiscoveryError, "#{what} is not valid JSON"
+        raise DiscoveryError.new("#{what} is not valid JSON", code: "discovery/invalid_document")
       end
-      raise DiscoveryError, "#{what} is not a JSON object" unless document.is_a?(Hash)
+      raise DiscoveryError.new("#{what} is not a JSON object", code: "discovery/invalid_document") unless document.is_a?(Hash)
 
       document
     end
 
-    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String]. The
-    # built-in transport already runs each request under this deadline, so it is not wrapped a second time.
+    # Every transport, the caller's own included, runs under the deadline and must answer [Integer, String] or
+    # [Integer, String, Hash of headers]. The built-in transport already runs each request under this deadline, so it
+    # is not wrapped a second time. Returns [status, body, headers], header names in lower case.
     def request(http, deadline, uri, what)
-      status, body = transport_get(http, deadline, uri, what)
+      status, body, headers = transport_get(http, deadline, uri, what)
       raise DiscoveryError, "the transport did not return [Integer, String]" unless status.is_a?(Integer) && body.is_a?(String)
 
-      [status, body]
+      received = {}
+      headers.each { |name, value| received[name.to_s.downcase] = value.to_s } if headers.is_a?(Hash)
+      [status, body, received]
     end
 
     # The built-in transport fails with fixed texts only. An error of the caller's transport (a
@@ -327,7 +360,7 @@ module Rakomi
 
       raise DiscoveryError, "#{what}: request failed: #{DeadlineExceeded}", cause: nil
     rescue DiscoveryError => e
-      raise DiscoveryError, "#{what}: #{URLCheck.escape(e.message)}", cause: nil if built_in
+      raise DiscoveryError.new("#{what}: #{URLCheck.escape(e.message)}", code: e.code), cause: nil if built_in
 
       raise DiscoveryError, "#{what}: request failed: #{error_class_name(e)}", cause: nil
     rescue StandardError => e
@@ -391,22 +424,22 @@ module Rakomi
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the
     # fields this client knows. Any failure stops discovery.
     def check_configuration(configuration, issuer, required, what, loopback_issuer)
-      raise DiscoveryError, "#{what} lacks issuer" unless configuration.key?("issuer")
+      raise DiscoveryError.new("#{what} lacks issuer", code: "discovery/invalid_document") unless configuration.key?("issuer")
 
       named = configuration["issuer"]
-      raise DiscoveryError, "#{what} issuer must be a string" unless named.is_a?(String)
+      raise DiscoveryError.new("#{what} issuer must be a string", code: "discovery/invalid_document") unless named.is_a?(String)
       unless named == issuer
-        raise DiscoveryError, "#{what} names issuer #{URLCheck.show(named)}, expected #{URLCheck.show(issuer)}"
+        raise DiscoveryError.new("#{what} names issuer #{URLCheck.show(named)}, expected #{URLCheck.show(issuer)}", code: "discovery/issuer_mismatch")
       end
 
       missing = required.reject { |field| present?(configuration, field) }
-      raise DiscoveryError, "#{what} lacks #{missing.join(", ")}" unless missing.empty?
+      raise DiscoveryError.new("#{what} lacks #{missing.join(", ")}", code: "discovery/invalid_document") unless missing.empty?
 
       STRING_ARRAY_FIELDS.each do |field|
         next unless configuration.key?(field)
 
         value = configuration[field]
-        raise DiscoveryError, "#{what} #{field} must be an array of strings" unless value.is_a?(Array) && value.all?(String)
+        raise DiscoveryError.new("#{what} #{field} must be an array of strings", code: "discovery/invalid_document") unless value.is_a?(Array) && value.all?(String)
       end
 
       configuration.each do |field, value|
@@ -424,21 +457,21 @@ module Rakomi
     # A URL from the document: https, or http when both the issuer and the URL are on a loopback host. The value
     # itself never appears in the error message; `field` comes cut and escaped.
     def check_url(value, field, what, loopback_issuer)
-      raise DiscoveryError, "#{what} #{field} must be a string" unless value.is_a?(String)
-      raise DiscoveryError, "#{what} #{field} must not carry user information" if URLCheck.userinfo?(value)
+      raise DiscoveryError.new("#{what} #{field} must be a string", code: "discovery/invalid_document") unless value.is_a?(String)
+      raise DiscoveryError.new("#{what} #{field} must not carry user information", code: "discovery/invalid_document") if URLCheck.userinfo?(value)
 
       scheme, host = URLCheck.parse(value)
-      raise DiscoveryError, "#{what} #{field} is not a valid URL" unless scheme
+      raise DiscoveryError.new("#{what} #{field} is not a valid URL", code: "discovery/invalid_document") unless scheme
       return if scheme == "https" || (loopback_issuer && URLCheck.loopback?(host))
 
-      raise DiscoveryError, "#{what} #{field} #{NOT_HTTPS}, and http only when the issuer is on one"
+      raise DiscoveryError.new("#{what} #{field} #{NOT_HTTPS}, and http only when the issuer is on one", code: "discovery/invalid_document")
     end
 
     def check_jwks(jwks)
       keys = jwks["keys"]
-      raise DiscoveryError, "jwks has no keys array" unless keys.is_a?(Array)
-      raise DiscoveryError, "jwks has no keys" if keys.empty?
-      raise DiscoveryError, "jwks holds an entry that is not an object" unless keys.all?(Hash)
+      raise DiscoveryError.new("jwks has no keys array", code: "discovery/invalid_document") unless keys.is_a?(Array)
+      raise DiscoveryError.new("jwks has no keys", code: "discovery/invalid_document") if keys.empty?
+      raise DiscoveryError.new("jwks holds an entry that is not an object", code: "discovery/invalid_document") unless keys.all?(Hash)
     end
   end
 end

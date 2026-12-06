@@ -1300,7 +1300,8 @@ class HTTPClientTest < Minitest::Test
     server = LocalServer.new do |socket, _head|
       socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
     end
-    assert_equal [200, "{}"], Rakomi::HTTPClient.new.get(URI(server.url("/x")))
+    status, body, headers = Rakomi::HTTPClient.new.get(URI(server.url("/x")))
+    assert_equal [200, "{}", "2"], [status, body, headers["content-length"]]
     head = server.requests.pop
     assert_match(/^Accept-Encoding: identity\r$/i, head)
     assert_match(%r{^Accept: application/json\r$}i, head)

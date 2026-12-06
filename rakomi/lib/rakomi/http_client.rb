@@ -102,7 +102,7 @@ module Rakomi
       @deadline.equal?(deadline)
     end
 
-    # Returns [status, body] for an https URI, or an http URI on a loopback host.
+    # Returns [status, body, headers] for an https URI, or an http URI on a loopback host.
     def get(uri)
       raise DiscoveryError, "refusing a non-https URL" unless self.class.permitted?(uri)
 
@@ -121,7 +121,7 @@ module Rakomi
         # A body shorter than its Content-Length is a failed request, not a short document.
         http.ignore_eof = false
         http.request(request) do |response|
-          return [response.code.to_i, read_body(http, response)]
+          return [response.code.to_i, read_body(http, response), response.to_hash.transform_values { |v| v.join(", ") }]
         end
       end
     # No wrapped error is kept as the cause: its text may name the host and port.
@@ -145,7 +145,9 @@ module Rakomi
       body = +""
       response.read_body do |chunk|
         body << chunk
-        raise DiscoveryError, "response exceeds #{@max_body_bytes} bytes" if body.bytesize > @max_body_bytes
+        if body.bytesize > @max_body_bytes
+          raise DiscoveryError.new("response exceeds #{@max_body_bytes} bytes", code: "discovery/too_large")
+        end
 
         @deadline.check!
         http.read_timeout = @deadline.left
