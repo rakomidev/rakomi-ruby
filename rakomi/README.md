@@ -114,7 +114,8 @@ When a token answer cannot be used (no access token, an unknown `token_type`, an
 integer, a refresh without a new refresh token, or an ID token that fails verification), the client revokes the
 tokens that answer carried before it raises (RFC 7009), so the session it started does not outlive the error: its
 refresh token first, then, on a code exchange, its access token, whether or not the first revocation succeeded. A
-failed revocation is logged without the token and does not change the error.
+failed revocation, whatever it raises, is logged without the token (the error code, or the class of an unexpected
+error) and does not change the error; a token that is empty or not a string is not sent.
 
 ## Verify access tokens in your API
 

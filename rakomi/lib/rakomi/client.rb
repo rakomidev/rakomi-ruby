@@ -596,12 +596,18 @@ module Rakomi
 
     # The tokens of an answer this client drops are revoked (RFC 7009), so the session it started does not outlive
     # the error: its refresh token first, then, on a code exchange, its access token, whether or not the first
-    # revocation succeeded. A failed revocation is logged without the token and does not change the error.
+    # revocation succeeded. A failed revocation, whatever it raises, is logged without the token (only the error
+    # code, or the class of an unexpected error) and does not change the error; nor does a logger that raises.
     def revoke_dropped(token, token_type_hint)
       revoke_token(token, token_type_hint: token_type_hint)
-    rescue Error => e
-      message = "rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{e.code})"
-      @logger ? @logger.warn(message) : warn(message)
+    rescue StandardError => e
+      reason = e.is_a?(Error) ? e.code : e.class.name
+      message = "rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})"
+      begin
+        @logger ? @logger.warn(message) : warn(message)
+      rescue StandardError
+        nil
+      end
     end
 
     def endpoint_error(response, endpoint)

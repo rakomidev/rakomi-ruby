@@ -11,6 +11,7 @@ class ClientTest < Minitest::Test
   DIR = File.expand_path("../../conformance/v1", __dir__)
   ISSUER = "https://issuer.test/t/tn_test"
   TOKEN_URL = "#{ISSUER}/oauth/token".freeze
+  REVOKE_URL = "#{ISSUER}/oauth/revoke".freeze
   JWKS_URL = "#{ISSUER}/.well-known/jwks.json".freeze
 
   def fixture(name = "full")
@@ -22,18 +23,28 @@ class ClientTest < Minitest::Test
   end
 
   # Serves the discovery fixture and answers the token endpoint with `token_answer` (a block), counting requests.
+  # The revocation endpoint answers `revocation_status` (none: no answer arrives) and records each request.
   class Server
-    attr_reader :counts
+    attr_reader :counts, :revocations
+    attr_accessor :revocation_status
 
     def initialize(fixture, &token_answer)
       @fixture = fixture["exchanges"]
       @token_answer = token_answer
       @counts = Hash.new(0)
+      @revocations = []
+      @revocation_status = nil
       @mutex = Mutex.new
     end
 
-    def call(method, url, _headers, body)
+    def call(method, url, headers, body)
       @mutex.synchronize { @counts[url] += 1 }
+      if url == REVOKE_URL
+        @revocations << { headers: headers, form: URI.decode_www_form(body).to_h }
+        raise IOError, "no answer" unless revocation_status
+
+        return Rakomi::Response.new(revocation_status, {}, "{}")
+      end
       served = @fixture.find { |e| e["request"]["method"] == method && e["request"]["url"] == url }
       if served
         r = served["response"]
@@ -232,6 +243,101 @@ class ClientTest < Minitest::Test
     assert_equal "oauth/invalid_token_response", error.code
     assert_equal 1, logged.length
     refute_includes logged.first, "rt-dropped"
+  end
+
+  def capture_logger(logged)
+    logger = Object.new
+    logger.define_singleton_method(:warn) { |message| logged << message }
+    logger
+  end
+
+  def exchange(c)
+    c.exchange_code("code-1", code_verifier: "verifier-1", redirect_uri: "https://app.test/cb", nonce: "nonce-1")
+  end
+
+  def test_the_warnings_of_a_dropped_code_exchange_omit_both_tokens
+    logged = []
+    server = Server.new(fixture) do |_form|
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at-dropped", token_type: "mac",
+                                                  refresh_token: "rt-dropped"))
+    end
+    server.revocation_status = 503
+    error = assert_raises(Rakomi::OAuthError) { exchange(client(server, logger: capture_logger(logged))) }
+    assert_equal "oauth/invalid_token_response", error.code
+    assert_equal [%w[rt-dropped refresh_token], %w[at-dropped access_token]],
+                 server.revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
+    assert_equal 2, logged.length
+    logged.each do |message|
+      refute_includes message, "rt-dropped"
+      refute_includes message, "at-dropped"
+    end
+  end
+
+  def test_an_unexpected_revocation_failure_is_logged_without_the_token_and_keeps_the_error
+    logged = []
+    server = Server.new(fixture) do |_form|
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at-dropped", token_type: "mac",
+                                                  refresh_token: "rt-dropped"))
+    end
+    c = client(server, logger: capture_logger(logged))
+    c.define_singleton_method(:revoke_token) { |token, **| raise ArgumentError, "unexpected #{token}" }
+    error = assert_raises(Rakomi::OAuthError) { exchange(c) }
+    assert_equal "oauth/invalid_token_response", error.code
+    assert_equal 2, logged.length
+    logged.each do |message|
+      refute_includes message, "rt-dropped"
+      refute_includes message, "at-dropped"
+    end
+  end
+
+  def test_a_logger_that_raises_does_not_change_the_error
+    server = Server.new(fixture) do |_form|
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at-dropped", token_type: "mac",
+                                                  refresh_token: "rt-dropped"))
+    end
+    logger = Object.new
+    logger.define_singleton_method(:warn) { |_message| raise IOError, "log sink down" }
+    error = assert_raises(Rakomi::OAuthError) { exchange(client(server, logger: logger)) }
+    assert_equal "oauth/invalid_token_response", error.code
+    assert_equal 2, server.revocations.length
+  end
+
+  def test_a_dropped_refresh_answer_revokes_only_its_refresh_token
+    server = Server.new(fixture) do |_form|
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at-dropped", token_type: "mac",
+                                                  refresh_token: "rt-dropped"))
+    end
+    server.revocation_status = 200
+    assert_raises(Rakomi::OAuthError) { client(server).refresh_token("rt-1") }
+    assert_equal [%w[rt-dropped refresh_token]],
+                 server.revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
+  end
+
+  def test_a_dropped_answer_is_revoked_with_client_secret_post
+    server = Server.new(fixture) do |_form|
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at-dropped", token_type: "mac",
+                                                  refresh_token: "rt-dropped"))
+    end
+    server.revocation_status = 200
+    c = client(server, client_auth_method: "client_secret_post")
+    assert_raises(Rakomi::OAuthError) { exchange(c) }
+    assert_equal 2, server.revocations.length
+    server.revocations.each do |r|
+      refute r[:headers].key?("authorization")
+      assert_equal %w[client-1 secret], r[:form].values_at("client_id", "client_secret")
+    end
+  end
+
+  def test_an_empty_or_non_string_token_of_a_dropped_answer_is_not_sent
+    [["", 42], [nil, ""], [{ "a" => 1 }, nil]].each do |access_token, refresh_token|
+      server = Server.new(fixture) do |_form|
+        Rakomi::Response.new(200, {}, JSON.generate(access_token: access_token, token_type: "Bearer",
+                                                    refresh_token: refresh_token))
+      end
+      server.revocation_status = 200
+      assert_raises(Rakomi::OAuthError) { exchange(client(server)) }
+      assert_empty server.revocations, [access_token, refresh_token].inspect
+    end
   end
 
   def test_a_discovery_timeout_has_its_code
