@@ -21,7 +21,8 @@ The strategy delegates every OAuth step to `Rakomi::Client` of the rakomi gem.
 - Sign-out keeps its rules: a POST or DELETE that passes the CSRF check, `client_id`, `post_logout_redirect_uri`, a
   new `state`, and `id_token_hint` from the session.
 - A token answer the callback does not hand to the app has its refresh token and then its access token revoked
-  (RFC 7009), the access token even when the refresh token's revocation fails.
+  (RFC 7009), the access token even when the refresh token's revocation fails. A failed revocation, whatever it
+  raises, is logged without the token and never changes the callback's failure.
 
 ## 0.4.1
 
