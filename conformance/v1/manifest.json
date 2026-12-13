@@ -1,5 +1,6 @@
 {
   "version": "1",
+  "generated_from": "80cc89bc8fc2a83f539373afcb67fe3ff9078692",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -111,6 +112,7 @@
     "token/id-token-missing-sub-revokes.json",
     "token/id-token-no-nonce-revokes.json",
     "token/id-token-ps256.json",
+    "token/id-token-refused-refresh-revocation-fails.json",
     "token/id-token-wrong-audience-revokes.json",
     "token/id-token-wrong-azp-revokes.json",
     "token/id-token-wrong-issuer-revokes.json",
