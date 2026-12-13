@@ -17,7 +17,10 @@ The full sign-in flow: `Rakomi::Client`.
 - Client authentication `client_secret_basic` (both parts form-encoded, RFC 6749 section 2.3.1),
   `client_secret_post`, or none for a public client; one method per request, the same on the token and revocation
   endpoints.
-- A token answer the client cannot use has its refresh token revoked before the error is raised.
+- A token answer the client cannot use has its tokens revoked (RFC 7009) before the error is raised: its refresh
+  token first, then, on a code exchange, its access token, whether or not the first revocation succeeded. A failed
+  revocation, whatever it raises, is logged without the token and never replaces the error, nor does a logger that
+  raises; an empty or non-string token is not sent.
 - Every error has a stable `code` (`config/…`, `discovery/…`, `state/…`, `oauth/…`, `auth/…`, `token/…`, `jwks/…`)
   and, when the server answered, `status`, `error`, `error_description`, `request_id` and `retry_after_seconds`.
 - Breaking: `Rakomi::Error.new` takes keyword arguments after the message, and every error has a `code`.

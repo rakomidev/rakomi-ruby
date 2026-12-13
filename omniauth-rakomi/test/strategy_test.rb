@@ -5,6 +5,8 @@ require "rack/test"
 require "json"
 require "openssl"
 require "uri"
+require "stringio"
+require "logger"
 require "omniauth-rakomi"
 
 OmniAuth.config.logger = Logger.new(IO::NULL)
@@ -221,12 +223,13 @@ class StrategyTest < Minitest::Test
     assert_equal "oauth_access_denied", failure
   end
 
-  def test_an_id_token_with_another_nonce_fails_and_its_refresh_token_is_revoked
+  def test_an_id_token_with_another_nonce_fails_and_its_tokens_are_revoked
     @issuer.nonce_override = "another"
     callback_with(sign_in)
     assert_equal "token_invalid_nonce", failure
-    revocation = @issuer.requests.find { |r| r[:url].end_with?("/oauth/revoke") }
-    assert_equal "rt-1", revocation[:form]["token"]
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal [%w[rt-1 refresh_token], %w[at-1 access_token]],
+                 revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
   end
 
   def test_an_id_token_of_another_issuer_fails
@@ -242,7 +245,85 @@ class StrategyTest < Minitest::Test
     @issuer.token_answer = ->(answer) { answer.except(:id_token) }
     callback_with(sign_in)
     assert_equal "missing_id_token", failure
-    assert(@issuer.requests.any? { |r| r[:url].end_with?("/oauth/revoke") && r[:form]["token"] == "rt-1" })
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal [%w[rt-1 refresh_token], %w[at-1 access_token]],
+                 revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
+  end
+
+  def test_a_failed_refresh_token_revocation_still_revokes_the_access_token
+    @issuer.token_answer = ->(answer) { answer.except(:id_token) }
+    @issuer.revocation_status = 503
+    callback_with(sign_in)
+    assert_equal "missing_id_token", failure
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal %w[rt-1 at-1], revocations.map { |r| r[:form]["token"] }
+  end
+
+  def revocations
+    @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+  end
+
+  def with_log
+    io = StringIO.new
+    previous = OmniAuth.config.logger
+    OmniAuth.config.logger = Logger.new(io)
+    yield
+    io.string
+  ensure
+    OmniAuth.config.logger = previous
+  end
+
+  def test_the_warnings_of_failed_revocations_omit_the_tokens
+    @issuer.token_answer = ->(answer) { answer.except(:id_token).merge(access_token: "at-dropped", refresh_token: "rt-dropped") }
+    @issuer.revocation_status = 503
+    log = with_log { callback_with(sign_in) }
+    assert_equal "missing_id_token", failure
+    assert_equal 2, log.scan("of a dropped token answer was not revoked").length
+    refute_includes log, "at-dropped"
+    refute_includes log, "rt-dropped"
+  end
+
+  def test_an_unexpected_revocation_failure_keeps_the_failure_and_omits_the_token
+    @issuer.token_answer = ->(answer) { answer.except(:id_token).merge(access_token: "at-dropped", refresh_token: "rt-dropped") }
+    location = sign_in
+    client = OmniAuth::Rakomi::Clients.fetch(issuer: FakeIssuer::ISSUER, client_id: "client-1", client_secret: "s3cr%t /+",
+                                             client_auth_method: nil, clock_tolerance: 30, http: @issuer)
+    tried = []
+    client.define_singleton_method(:revoke_token) do |token, **|
+      tried << token
+      raise ArgumentError, "unexpected #{token}"
+    end
+    log = with_log { callback_with(location) }
+    assert_equal "missing_id_token", failure
+    assert_equal %w[rt-dropped at-dropped], tried
+    assert_equal 2, log.scan("(ArgumentError)").length
+    refute_includes log, "at-dropped"
+    refute_includes log, "rt-dropped"
+  end
+
+  def test_an_answer_without_a_refresh_token_has_only_its_access_token_revoked
+    @issuer.token_answer = ->(answer) { answer.except(:id_token, :refresh_token) }
+    callback_with(sign_in)
+    assert_equal "missing_id_token", failure
+    assert_equal [%w[at-1 access_token]], revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
+  end
+
+  def test_a_dropped_answer_is_revoked_with_client_secret_post
+    @options[:client_auth_method] = "client_secret_post"
+    @issuer.token_answer = ->(answer) { answer.except(:id_token) }
+    callback_with(sign_in)
+    assert_equal "missing_id_token", failure
+    assert_equal 2, revocations.length
+    revocations.each do |r|
+      refute r[:headers].key?("authorization")
+      assert_equal ["client-1", "s3cr%t /+"], r[:form].values_at("client_id", "client_secret")
+    end
+  end
+
+  def test_dropping_without_a_token_set_sends_nothing
+    strategy = OmniAuth::Strategies::Rakomi.new(->(_env) { [200, {}, []] }, **@options)
+    strategy.send(:drop_token_set)
+    assert_empty revocations
   end
 
   def test_a_wrong_secret_fails_as_invalid_client

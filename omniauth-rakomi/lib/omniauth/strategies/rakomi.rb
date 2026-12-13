@@ -251,13 +251,30 @@ module OmniAuth
         nil
       end
 
-      # A token answer the strategy does not hand to the app has its refresh token revoked.
+      # A token answer the strategy does not hand to the app has its tokens revoked (RFC 7009): its refresh token
+      # first, then its access token, whether or not the first revocation succeeded.
       def drop_token_set
-        refresh_token = @token_set.refresh_token
+        token_set = @token_set
         @token_set = nil
-        rakomi_client.revoke_token(refresh_token) if refresh_token
-      rescue ::Rakomi::Error => e
-        log :warn, "the refresh token of a dropped token answer was not revoked (#{e.code})"
+        return unless token_set
+
+        revoke_dropped(token_set.refresh_token, "refresh_token")
+        revoke_dropped(token_set.access_token, "access_token")
+      end
+
+      # A failed revocation, whatever it raises, is logged without the token (only the error code, or the class of an
+      # unexpected error) and does not change the failure of the callback; nor does a logger that raises.
+      def revoke_dropped(token, token_type_hint)
+        return unless token.is_a?(String) && !token.empty?
+
+        rakomi_client.revoke_token(token, token_type_hint: token_type_hint)
+      rescue StandardError => e
+        reason = e.is_a?(::Rakomi::Error) ? e.code : e.class.name
+        begin
+          log :warn, "the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})"
+        rescue StandardError
+          nil
+        end
       end
 
       def with_rakomi_errors

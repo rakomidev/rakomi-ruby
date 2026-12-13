@@ -34,7 +34,7 @@ issuer's discovery document for 5 minutes and its keys for the `max-age` the iss
 | `http` | built-in | Your own transport, see below. |
 | `clock` | system clock | A callable returning the current time in seconds. |
 | `clock_tolerance` | `30` | Seconds of clock skew accepted on `exp`, `nbf` and `iat`, kept within 0 to 120. |
-| `logger` | `Kernel#warn` | Receives `warn` when a refresh token could not be revoked (see "Dropped answers"). |
+| `logger` | `Kernel#warn` | Receives `warn` when a token of a dropped answer could not be revoked (see "Dropped answers"). |
 
 A missing or invalid option raises `Rakomi::ConfigurationError` when the client is built, before any request.
 
@@ -112,8 +112,10 @@ raises `config/unsupported_operation`.
 
 When a token answer cannot be used (no access token, an unknown `token_type`, an `expires_in` that is not an
 integer, a refresh without a new refresh token, or an ID token that fails verification), the client revokes the
-refresh token that answer carried before it raises, so the session it started does not outlive the error. A failed
-revocation is logged without the token and does not change the error.
+tokens that answer carried before it raises (RFC 7009), so the session it started does not outlive the error: its
+refresh token first, then, on a code exchange, its access token, whether or not the first revocation succeeded. A
+failed revocation, whatever it raises, is logged without the token (the error code, or the class of an unexpected
+error) and does not change the error; a token that is empty or not a string is not sent.
 
 ## Verify access tokens in your API
 

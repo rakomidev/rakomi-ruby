@@ -51,7 +51,7 @@ module Rakomi
   # - http: a transport with the contract of Rakomi::Transport (it must not follow redirects).
   # - clock: a callable returning the current time in seconds (default: the system clock).
   # - clock_tolerance: seconds of skew accepted on exp, nbf and iat; default 30, kept within 0..120.
-  # - logger: receives #warn when the refresh token of a dropped token answer could not be revoked (default: Kernel#warn).
+  # - logger: receives #warn when a token of a dropped token answer could not be revoked (default: Kernel#warn).
   class Client
     DEFAULT_SCOPE = "openid profile email"
     DEFAULT_CLOCK_TOLERANCE = 30
@@ -573,7 +573,9 @@ module Rakomi
 
         claims = body["id_token"] && verify_id_token(body["id_token"], nonce: refresh ? nil : nonce)
       rescue Error
-        revoke_dropped(successor) if successor
+        revoke_dropped(successor, "refresh_token") if successor
+        access_token = body["access_token"]
+        revoke_dropped(access_token, "access_token") if !refresh && access_token.is_a?(String) && !access_token.empty?
         raise
       end
       TokenSet.new(access_token: body["access_token"], token_type: body["token_type"], expires_in: body["expires_in"],
@@ -592,13 +594,20 @@ module Rakomi
       "has no new refresh_token" if refresh && !(body["refresh_token"].is_a?(String) && !body["refresh_token"].empty?)
     end
 
-    # The refresh token of an answer this client drops is revoked, so the session it started does not outlive the
-    # error. A failed revocation is logged without the token and does not change the error.
-    def revoke_dropped(refresh_token)
-      revoke_token(refresh_token, token_type_hint: "refresh_token")
-    rescue Error => e
-      message = "rakomi: the refresh token of a dropped token answer was not revoked (#{e.code})"
-      @logger ? @logger.warn(message) : warn(message)
+    # The tokens of an answer this client drops are revoked (RFC 7009), so the session it started does not outlive
+    # the error: its refresh token first, then, on a code exchange, its access token, whether or not the first
+    # revocation succeeded. A failed revocation, whatever it raises, is logged without the token (only the error
+    # code, or the class of an unexpected error) and does not change the error; nor does a logger that raises.
+    def revoke_dropped(token, token_type_hint)
+      revoke_token(token, token_type_hint: token_type_hint)
+    rescue StandardError => e
+      reason = e.is_a?(Error) ? e.code : e.class.name
+      message = "rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})"
+      begin
+        @logger ? @logger.warn(message) : warn(message)
+      rescue StandardError
+        nil
+      end
     end
 
     def endpoint_error(response, endpoint)
