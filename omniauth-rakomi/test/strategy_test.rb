@@ -221,12 +221,13 @@ class StrategyTest < Minitest::Test
     assert_equal "oauth_access_denied", failure
   end
 
-  def test_an_id_token_with_another_nonce_fails_and_its_refresh_token_is_revoked
+  def test_an_id_token_with_another_nonce_fails_and_its_tokens_are_revoked
     @issuer.nonce_override = "another"
     callback_with(sign_in)
     assert_equal "token_invalid_nonce", failure
-    revocation = @issuer.requests.find { |r| r[:url].end_with?("/oauth/revoke") }
-    assert_equal "rt-1", revocation[:form]["token"]
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal [%w[rt-1 refresh_token], %w[at-1 access_token]],
+                 revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
   end
 
   def test_an_id_token_of_another_issuer_fails
@@ -242,7 +243,18 @@ class StrategyTest < Minitest::Test
     @issuer.token_answer = ->(answer) { answer.except(:id_token) }
     callback_with(sign_in)
     assert_equal "missing_id_token", failure
-    assert(@issuer.requests.any? { |r| r[:url].end_with?("/oauth/revoke") && r[:form]["token"] == "rt-1" })
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal [%w[rt-1 refresh_token], %w[at-1 access_token]],
+                 revocations.map { |r| r[:form].values_at("token", "token_type_hint") }
+  end
+
+  def test_a_failed_refresh_token_revocation_still_revokes_the_access_token
+    @issuer.token_answer = ->(answer) { answer.except(:id_token) }
+    @issuer.revocation_status = 503
+    callback_with(sign_in)
+    assert_equal "missing_id_token", failure
+    revocations = @issuer.requests.select { |r| r[:url].end_with?("/oauth/revoke") }
+    assert_equal %w[rt-1 at-1], revocations.map { |r| r[:form]["token"] }
   end
 
   def test_a_wrong_secret_fails_as_invalid_client

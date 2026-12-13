@@ -20,6 +20,9 @@ The strategy delegates every OAuth step to `Rakomi::Client` of the rakomi gem.
   request; `authorize_params` sets extra parameters for every request.
 - Sign-out keeps its rules: a POST or DELETE that passes the CSRF check, `client_id`, `post_logout_redirect_uri`, a
   new `state`, and `id_token_hint` from the session.
+- A token answer the callback does not hand to the app has its refresh token and then its access token revoked
+  (RFC 7009), the access token even when the refresh token's revocation fails.
+
 ## 0.4.1
 
 Sign-out also runs on a DELETE, with the same CSRF check as a POST.

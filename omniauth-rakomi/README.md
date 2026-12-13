@@ -71,7 +71,8 @@ Failure messages: `csrf_detected`; `missing_issuer` and `invalid_issuer`; `disco
 `oauth_invalid_grant`, `oauth_invalid_client`, `token_invalid_nonce` or `token_expired`.
 
 A token answer the callback does not hand to your app (an unusable answer, an ID token that fails verification, an
-answer without an ID token) has its refresh token revoked at the issuer (RFC 7009) before the callback fails.
+answer without an ID token) has its refresh token and then its access token revoked at the issuer (RFC 7009) before
+the callback fails.
 
 The refresh token in `credentials` is rotated on every use: call `Rakomi::Client#refresh_token` and store the new
 refresh token before you use the new access token (see the [`rakomi` README](../rakomi/README.md)).
