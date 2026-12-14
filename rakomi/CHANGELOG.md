@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `verify_access_token` accepts a guest token (anonymous sign-in: `is_anonymous` true, `sid`, no `email`); `email` is no longer a required claim of a user token. `sid` still is.
+
 ## 0.5.0
 
 The full sign-in flow: `Rakomi::Client`.
