@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `verify_access_token` accepts a guest token (anonymous sign-in: `is_anonymous` true, `sid`, no `email`); `email` is no longer a required claim of a user token. `sid` still is.
+- `verify_access_token` accepts a guest token (anonymous sign-in: `is_anonymous` true, `sid`, no `email`); every other user token still needs `email` and `sid` (`is_anonymous` counts only as the JSON boolean `true`).
 
 ## 0.5.0
 

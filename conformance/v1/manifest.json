@@ -186,6 +186,9 @@
     "verify/typ-application-at-jwt.json",
     "verify/typ-jwt.json",
     "verify/unknown-kid.json",
+    "verify/user-token-missing-email-is-anonymous-false.json",
+    "verify/user-token-missing-email-is-anonymous-string.json",
+    "verify/user-token-missing-email.json",
     "verify/user-token-missing-sid.json",
     "verify/within-clock-tolerance.json",
     "verify/wrong-audience.json"

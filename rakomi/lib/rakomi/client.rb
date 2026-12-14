@@ -274,6 +274,8 @@ module Rakomi
       end
       required = %w[sub tenant_id exp iat jti]
       required << "sid" unless claims["m2m"] == true
+      # A guest token (anonymous sign-in, is_anonymous the JSON boolean true) has no email until the account is claimed.
+      required << "email" unless claims["m2m"] == true || claims["is_anonymous"] == true
       require_claims!(claims, required)
 
       check_times!(claims)
