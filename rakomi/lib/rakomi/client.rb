@@ -273,7 +273,7 @@ module Rakomi
         raise token_error("the token is not for this audience", "token/invalid_audience")
       end
       required = %w[sub tenant_id exp iat jti]
-      required += %w[email sid] unless claims["m2m"] == true
+      required << "sid" unless claims["m2m"] == true
       require_claims!(claims, required)
 
       check_times!(claims)

@@ -1,6 +1,5 @@
 {
   "version": "1",
-  "generated_from": "80cc89bc8fc2a83f539373afcb67fe3ff9078692",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -151,6 +150,7 @@
     "verify/epoch-in-future.json",
     "verify/es256-mode-a.json",
     "verify/expired.json",
+    "verify/guest-token-without-email.json",
     "verify/issued-in-future.json",
     "verify/issuer-host-case.json",
     "verify/issuer-trailing-slash.json",
@@ -186,7 +186,6 @@
     "verify/typ-application-at-jwt.json",
     "verify/typ-jwt.json",
     "verify/unknown-kid.json",
-    "verify/user-token-missing-email.json",
     "verify/user-token-missing-sid.json",
     "verify/within-clock-tolerance.json",
     "verify/wrong-audience.json"
