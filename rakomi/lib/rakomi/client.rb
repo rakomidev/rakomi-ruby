@@ -277,6 +277,10 @@ module Rakomi
       # A guest token (anonymous sign-in, is_anonymous the JSON boolean true) has no email until the account is claimed.
       required << "email" unless claims["m2m"] == true || claims["is_anonymous"] == true
       require_claims!(claims, required)
+      if required.include?("email") && !(claims["email"].is_a?(String) && !claims["email"].empty?)
+        # An email that is there must be a usable one: "" or a non-string is no email.
+        raise token_error("the token's email is empty or not a string", "token/missing_claims")
+      end
 
       check_times!(claims)
       check_access_token_age!(claims)

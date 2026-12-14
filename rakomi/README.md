@@ -133,7 +133,7 @@ Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The ke
 issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
 a header naming another one is refused. It checks `typ` (`at+jwt`), `iss` exactly, `aud`, `exp`, `nbf`, `iat` (at
 most 3660 seconds old), the required claims (`sub`, `tenant_id`, `iss`, `aud`, `exp`, `iat`, `jti`, plus `sid`
-and `email` for a user token; a guest token, `is_anonymous` true, has no `email`), `rkm_env`, and the issuer's `revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are
+and `email`, a non-empty string, for a user token; a guest token, `is_anonymous` true, has no `email`), `rkm_env`, and the issuer's `revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are
 refused by this method. Failures raise `Rakomi::TokenError`.
 
 ## Errors
