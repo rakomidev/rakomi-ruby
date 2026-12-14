@@ -3,7 +3,7 @@
   "exchanges": [],
   "id": "verify/user-token-missing-email",
   "operation": "verify_access_token",
-  "description": "A user token that is not a guest (no is_anonymous true) needs email.",
+  "description": "A user token needs email.",
   "config": {
     "issuer": "https://issuer.test/t/tn_test"
   },
