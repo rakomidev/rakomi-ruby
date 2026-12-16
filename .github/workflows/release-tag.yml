@@ -1,0 +1,123 @@
+name: Release tag
+
+# Creates the annotated release tag v<version> that publish.yml publishes from. It runs on a push to main that
+# changes the version of either gem, or on a dispatch on main, and tags the commit it runs on. Both gems must
+# declare the same version (publish.yml refuses a tag that names another version of either). A tag that already
+# exists is never moved or recreated: the run reports it and ends.
+#
+# The tag is pushed with a token of the release App (rakomi-sdk-release-push), minted for this repository only
+# with contents: write. A tag pushed with the workflow's own GITHUB_TOKEN would not start publish.yml, and the
+# release-tag-creation ruleset admits only that App to create a v* tag. The App's credentials live in the
+# `release-tag` environment, which admits main only.
+#
+# main moves only through a pull request whose CI is green, so the tagged commit is a tested one.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - rakomi/lib/rakomi/version.rb
+      - omniauth-rakomi/lib/omniauth/rakomi/version.rb
+  workflow_dispatch:
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-tag
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: "3.4"
+          bundler-cache: false
+
+      - name: Read the version both gems declare
+        id: version
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::release tags are created from main only (ref ${REF})"
+            exit 1
+          fi
+          VERSION=""
+          for GEM in rakomi omniauth-rakomi; do
+            GEM_VERSION="$(cd "${GEM}" && ruby -e 'print Gem::Specification.load(ARGV[0]).version' "${GEM}.gemspec")"
+            if [ -z "${VERSION}" ]; then
+              VERSION="${GEM_VERSION}"
+            elif [ "${GEM_VERSION}" != "${VERSION}" ]; then
+              echo "::error::rakomi is version ${VERSION}, omniauth-rakomi is version ${GEM_VERSION}; both must match"
+              exit 1
+            fi
+          done
+          # X.Y.Z, optionally followed by RubyGems prerelease segments (e.g. 1.2.3.pre.1).
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9A-Za-z]+)*$ ]]; then
+            echo "::error::version ${VERSION} is not a release version"
+            exit 1
+          fi
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version ${VERSION}, tag v${VERSION}"
+
+      - name: Mint the release-tag token
+        id: tag-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.RELEASE_TAG_APP_ID }}
+          private-key: ${{ secrets.RELEASE_TAG_APP_PRIVATE_KEY }}
+          owner: rakomidev
+          repositories: rakomi-ruby
+          permission-contents: write
+
+      - name: Create the annotated release tag on this commit
+        env:
+          TAG_TOKEN: ${{ steps.tag-token.outputs.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${TAG_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          git config user.name "Rakomi Release Bot"
+          git config user.email "release-bot@rakomi.com"
+          authgit() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_B64}" "$@"; }
+          # The commit a tag on the remote peels to; empty when the tag is absent.
+          remote_tag_commit() {
+            authgit ls-remote origin "refs/tags/$1^{}" "refs/tags/$1" \
+              | awk -v t="refs/tags/$1" '$2 == t "^{}" { p = $1 } $2 == t { l = $1 } END { print (p != "" ? p : l) }'
+          }
+          EXISTING="$(remote_tag_commit "${TAG}")"
+          if [ "${EXISTING}" = "${HEAD_SHA}" ]; then
+            echo "${TAG} already exists at ${HEAD_SHA} — nothing to create"
+            exit 0
+          fi
+          if [ -n "${EXISTING}" ]; then
+            echo "::notice::${TAG} already exists at ${EXISTING}; a release tag is never moved. Raise the version to release ${HEAD_SHA}."
+            exit 0
+          fi
+          git tag -a "${TAG}" -m "${TAG}" "${HEAD_SHA}"
+          # A tag push can be answered `! [remote rejected] <tag> -> <tag> (failed)` by a transient GitHub
+          # failure. At most 3 attempts, 15 s apart; before each retry the remote is read: the tag already at
+          # this commit = done, at any other commit = refused. Never forced, a tag is never moved.
+          ATTEMPT=1
+          until authgit push origin "refs/tags/${TAG}"; do
+            if [ "${ATTEMPT}" -ge 3 ]; then echo "::error::${TAG}: push failed ${ATTEMPT} times"; exit 1; fi
+            sleep 15
+            REMOTE="$(remote_tag_commit "${TAG}")" || REMOTE=""
+            if [ "${REMOTE}" = "${HEAD_SHA}" ]; then echo "${TAG} is on the remote at ${HEAD_SHA}"; break; fi
+            if [ -n "${REMOTE}" ]; then echo "::error::${TAG} exists on the remote at another commit"; exit 1; fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+          echo "created ${TAG} at ${HEAD_SHA}"
