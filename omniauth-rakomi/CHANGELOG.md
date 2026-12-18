@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+Released with the rakomi gem 0.6.0, which it now requires.
+
+- Breaking: sign-in, token exchange, refresh and revocation go through the rakomi gem's discovery, which now refuses a document whose token, revocation or other credential-receiving endpoint, or `jwks_uri`, is on another origin than the one it was read from. Requests to the token endpoint are time-bounded (10 s, at most 6 s for a refresh).
+
 ## 0.5.0
 
 The strategy delegates every OAuth step to `Rakomi::Client` of the rakomi gem.

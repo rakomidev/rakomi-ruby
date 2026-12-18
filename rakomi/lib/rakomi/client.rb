@@ -50,7 +50,7 @@ module Rakomi
   # - client_auth_method: "client_secret_basic" (default with a secret) or "client_secret_post".
   # - http: a transport with the contract of Rakomi::Transport (it must not follow redirects).
   # - timeout: seconds one request to the token or revocation endpoint may take in all (name lookup, connect, TLS,
-  #   headers and body). Default 10, and 6 for a refresh-token grant so that the one retry of a lost refresh answer
+  #   headers and body). Default 10, and at most 6 for a refresh-token grant (a larger value does not lengthen it) so that the one retry of a lost refresh answer
   #   (within 8 s of the first send) still fits the 10 s the server keeps a lost rotation. A request that runs out
   #   of time is a lost answer: oauth/network_error (a refresh is retried once like any lost answer). To cancel a call, interrupt the calling thread (Timeout.timeout,
   #   Thread#raise): the request stops and nothing is retried.
@@ -518,7 +518,14 @@ module Rakomi
 
     def token_request(form)
       refresh = form["grant_type"] == "refresh_token"
-      post_form(discover.token_endpoint, form, @timeout || (refresh ? REFRESH_TIMEOUT : HTTPClient::DEFAULT_TIMEOUT))
+      post_form(discover.token_endpoint, form, limit(refresh))
+    end
+
+    # A refresh never runs longer than REFRESH_TIMEOUT, whatever the caller's timeout: the retry of a lost answer
+    # must still fit the server's rotation window.
+    def limit(refresh)
+      base = @timeout || HTTPClient::DEFAULT_TIMEOUT
+      refresh ? [base, REFRESH_TIMEOUT].min : base
     end
 
     # POSTs a form with the client's authentication (RFC 6749, section 2.3). Returns the Rakomi::Response, or nil when

@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-- Requests to the token and revocation endpoints are bounded in all (name lookup, connect, TLS, headers and body): 10 s, and 6 s for a refresh-token grant so that the one retry of a lost refresh answer still fits the server's 10 s window. `Rakomi::Client.new(timeout:)` sets one value for both. A request that runs out of time is a lost answer (`oauth/network_error`; a refresh is retried once like any lost answer); this holds for a transport passed as `http:` too. Interrupting the calling thread (`Timeout.timeout`, `Thread#raise`) cancels the request and is never retried.
-- Discovery refuses (`discovery/invalid_document`) a document whose `jwks_uri` or any `_endpoint` other than `authorization_endpoint` and `end_session_endpoint` (token, revocation, introspection, userinfo, device authorization, pushed authorization, ...) is not on the origin (scheme, host, port) the document was read from, so a client secret, a code or a token never goes to another host.
+- Breaking: discovery refuses (`discovery/invalid_document`) a document whose `jwks_uri` or any `_endpoint` other than `authorization_endpoint` and `end_session_endpoint` (token, revocation, introspection, userinfo, device authorization, pushed authorization, ...) is not on the origin (scheme, host, port) the document was read from, so a client secret, a code or a token never goes to another host. A default port counts as the same origin (`https://x` and `https://x:443`). An issuer that publishes such an endpoint on another origin is now refused, not skipped.
+- Requests to the token and revocation endpoints are bounded in all (name lookup, connect, TLS, headers and body): 10 s, and 6 s for a refresh-token grant so that the one retry of a lost refresh answer still fits the server's 10 s window. `Rakomi::Client.new(timeout:)` sets one value for both; it never lengthens the 6 s of a refresh (a refresh uses the smaller of the two). A request that runs out of time is a lost answer (`oauth/network_error`; a refresh is retried once like any lost answer); this holds for a transport passed as `http:` too. Interrupting the calling thread (`Timeout.timeout`, `Thread#raise`) cancels the request and is never retried.
 - `verify_access_token` accepts a guest token (anonymous sign-in: `is_anonymous` true, `sid`, no `email`); every other user token still needs `sid` and an `email` that is a non-empty string (`""` or a non-string is `token/missing_claims`; `is_anonymous` counts only as the JSON boolean `true`).
 
 ## 0.5.0
