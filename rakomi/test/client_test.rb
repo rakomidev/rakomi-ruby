@@ -174,6 +174,17 @@ class ClientTest < Minitest::Test
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
   end
 
+  def test_a_callers_timeout_never_lengthens_the_refresh_limit
+    seen = []
+    [[30, 6, 30], [3, 3, 3]].each do |timeout, refresh_limit, other_limit|
+      c = client(Server.new(fixture) { tokens("x") }, timeout: timeout)
+      c.define_singleton_method(:send_post) { |_url, _headers, _body, limit| seen << limit && nil }
+      c.send(:token_request, { "grant_type" => "refresh_token", "refresh_token" => "rt" })
+      c.send(:token_request, { "grant_type" => "authorization_code", "code" => "c" })
+      assert_equal [refresh_limit, other_limit], seen.last(2)
+    end
+  end
+
   def test_the_default_timeout_is_ten_seconds_and_a_bad_timeout_is_refused
     assert_equal 10, Rakomi::HTTPClient::DEFAULT_TIMEOUT
     assert_equal 6, Rakomi::Client::REFRESH_TIMEOUT

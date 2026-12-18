@@ -582,6 +582,16 @@ class DiscoverTest < Minitest::Test
     assert_equal "https://API.rakomi.com:443/oauth/revoke", discovery.revocation_endpoint
   end
 
+  def test_default_ports_are_the_same_origin_in_both_directions
+    issuer = "https://api.rakomi.com:443/t/tn_0123456789abcdef0123456789abcdef"
+    config = configuration("issuer" => issuer, "token_endpoint" => "https://api.rakomi.com/oauth/token",
+                           "revocation_endpoint" => "https://api.rakomi.com:443/oauth/revoke")
+    body = [200, JSON.generate(config)]
+    documents = [issuer, ISSUER].to_h { |base| ["#{base}/.well-known/openid-configuration", body] }
+    discovery = Rakomi.discover(issuer, http: FakeHTTP.new(documents.merge(JWKS_URL => [200, JSON.generate(jwks)])))
+    assert_equal "https://api.rakomi.com/oauth/token", discovery.token_endpoint
+  end
+
   def test_refuses_every_http_endpoint
     %w[userinfo_endpoint revocation_endpoint end_session_endpoint introspection_endpoint
        device_authorization_endpoint pushed_authorization_request_endpoint].each do |field|
