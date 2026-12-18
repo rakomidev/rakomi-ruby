@@ -162,6 +162,12 @@ verifier or a token to another host. The built-in transport allows 5 seconds to 
 read or write, reads at most 1 MiB, and accepts `https` only (plain `http` only on `localhost`, `127.0.0.1`,
 `[::1]`).
 
+`Rakomi::Client.new(..., timeout: seconds)` bounds each request to the token or revocation endpoint in all (name
+lookup, connect, TLS, headers and body), also for your own transport. Without it a request may take 10 seconds, and
+a refresh-token grant 6, so that the one retry of a lost refresh answer (within 8 seconds) still fits the 10 seconds
+the server keeps a rotation. A request that runs out of time is a lost answer (`oauth/network_error`). To cancel a
+call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing is retried.
+
 ## Discovery
 
 `client.discover` (and `Rakomi.discover(issuer, timeout: 10, http: nil)`) reads the issuer's OAuth 2.0 Authorization
@@ -172,6 +178,8 @@ the whole call. A document that is a JSON object must pass these checks, or disc
 URL:
 
 - it names exactly the issuer passed in (checked first; `discovery/issuer_mismatch`);
+- its `jwks_uri` and every `_endpoint` except `authorization_endpoint` and `end_session_endpoint` are on the origin
+  (scheme, host, port) the document was read from (`discovery/invalid_document`);
 - it has `issuer`, `authorization_endpoint`, `token_endpoint`, `jwks_uri` and `response_types_supported`, and an
   OpenID Connect document also `subject_types_supported` and `id_token_signing_alg_values_supported`;
 - `jwks_uri` and every `*_endpoint` is an `https` URL without user information (`http` only when both the issuer and

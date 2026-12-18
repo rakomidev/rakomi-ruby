@@ -241,7 +241,7 @@ module Rakomi
           last_error = e
           next
         end
-        check_configuration(configuration, issuer, required, what, loopback_issuer)
+        check_configuration(configuration, issuer, required, what, loopback_issuer, uri)
         break
       end
       # Once the time is up, a failed last request is not reported: the time running out is (as before every URL).
@@ -423,7 +423,7 @@ module Rakomi
 
     # Checks a document that is a JSON object: issuer first, then the required fields, then the types of the
     # fields this client knows. Any failure stops discovery.
-    def check_configuration(configuration, issuer, required, what, loopback_issuer)
+    def check_configuration(configuration, issuer, required, what, loopback_issuer, source)
       raise DiscoveryError.new("#{what} lacks issuer", code: "discovery/invalid_document") unless configuration.key?("issuer")
 
       named = configuration["issuer"]
@@ -446,7 +446,21 @@ module Rakomi
         next unless field == "jwks_uri" || field.end_with?("_endpoint")
 
         check_url(value, URLCheck.shorten(field), what, loopback_issuer)
+        check_origin(value, URLCheck.shorten(field), what, source) unless BROWSER_ENDPOINTS.include?(field)
       end
+    end
+
+    # Endpoints the browser is sent to: they receive no credential, code or token from this client.
+    BROWSER_ENDPOINTS = %w[authorization_endpoint end_session_endpoint].freeze
+
+    # jwks_uri and every endpoint this client may send a credential, a code or a token to (token, revocation,
+    # introspection, userinfo, device authorization, pushed authorization requests, ...) stay on the origin
+    # (scheme, host, port) the discovery document was read from. A caller's own configuration is not checked here.
+    def check_origin(value, field, what, source)
+      url = URI.parse(value)
+      return if [url.scheme, url.host&.downcase, url.port] == [source.scheme, source.host&.downcase, source.port]
+
+      raise DiscoveryError.new("#{what} #{field} is not on the origin the document was read from", code: "discovery/invalid_document")
     end
 
     def present?(configuration, field)
