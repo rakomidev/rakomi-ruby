@@ -206,8 +206,11 @@ class DiscoverTest < Minitest::Test
   def test_issuer_with_path_keeps_the_path
     issuer = "https://id.example.com/tenant"
     fake = FakeHTTP.new(
-      "#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(configuration("issuer" => issuer))],
-      JWKS_URL => [200, JSON.generate(jwks)]
+      "#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(configuration(
+        "issuer" => issuer, "token_endpoint" => "https://id.example.com/token",
+        "userinfo_endpoint" => "https://id.example.com/userinfo", "jwks_uri" => "https://id.example.com/jwks.json"
+      ))],
+      "https://id.example.com/jwks.json" => [200, JSON.generate(jwks)]
     )
     assert_equal issuer, Rakomi.discover(issuer, http: fake).issuer
   end
@@ -232,7 +235,8 @@ class DiscoverTest < Minitest::Test
       fake = FakeHTTP.new(
         "#{base}/t/tn_x/.well-known/openid-configuration" =>
           [200, JSON.generate(configuration("issuer" => issuer, "jwks_uri" => jwks_url,
-                                            "token_endpoint" => "#{base}/oauth/token"))],
+                                            "token_endpoint" => "#{base}/oauth/token",
+                                            "userinfo_endpoint" => "#{base}/oauth/userinfo"))],
         jwks_url => [200, JSON.generate(jwks)]
       )
       assert_equal issuer, Rakomi.discover(issuer, http: fake).issuer
@@ -557,6 +561,25 @@ class DiscoverTest < Minitest::Test
   def test_authorization_server_metadata_with_a_non_https_endpoint_stops_discovery
     assert_stops_at_authorization_server(as_metadata("token_endpoint" => "http://api.rakomi.com/oauth/token"),
                                          /token_endpoint must be an https URL/)
+  end
+
+  def test_refuses_a_credential_endpoint_or_jwks_uri_on_another_origin
+    %w[jwks_uri token_endpoint userinfo_endpoint revocation_endpoint introspection_endpoint
+       device_authorization_endpoint backchannel_authentication_endpoint
+       pushed_authorization_request_endpoint].each do |field|
+      [["https://evil.example.com/x", "host"], ["https://api.rakomi.com:8443/x", "port"]].each do |url, _what|
+        assert_refused(/#{field} is not on the origin/) { Rakomi.discover(ISSUER, http: http(configuration(field => url))) }
+      end
+    end
+  end
+
+  def test_browser_endpoints_and_same_origin_endpoints_are_allowed
+    config = configuration("authorization_endpoint" => "https://accounts.other.example/authorize",
+                           "end_session_endpoint" => "https://accounts.other.example/logout",
+                           "revocation_endpoint" => "https://API.rakomi.com:443/oauth/revoke")
+    discovery = Rakomi.discover(ISSUER, http: http(config))
+    assert_equal "https://accounts.other.example/authorize", discovery.authorization_endpoint
+    assert_equal "https://API.rakomi.com:443/oauth/revoke", discovery.revocation_endpoint
   end
 
   def test_refuses_every_http_endpoint
@@ -896,6 +919,7 @@ class DiscoverTest < Minitest::Test
     base = "http://[::1]:3001"
     issuer = "#{base}/t/tn_x"
     loopback = configuration("issuer" => issuer, "jwks_uri" => "#{base}/jwks.json", "token_endpoint" => "#{base}/token",
+                             "userinfo_endpoint" => "#{base}/userinfo",
                              "authorization_endpoint" => "http://localhost:3000/authorize")
     fake = FakeHTTP.new("#{issuer}/.well-known/openid-configuration" => [200, JSON.generate(loopback)],
                         "#{base}/jwks.json" => [200, JSON.generate(jwks)])

@@ -49,6 +49,11 @@ module Rakomi
   # - client_secret: for a confidential client; without one the client is public (client_id in the body).
   # - client_auth_method: "client_secret_basic" (default with a secret) or "client_secret_post".
   # - http: a transport with the contract of Rakomi::Transport (it must not follow redirects).
+  # - timeout: seconds one request to the token or revocation endpoint may take in all (name lookup, connect, TLS,
+  #   headers and body). Default 10, and 6 for a refresh-token grant so that the one retry of a lost refresh answer
+  #   (within 8 s of the first send) still fits the 10 s the server keeps a lost rotation. A request that runs out
+  #   of time is a lost answer: oauth/network_error (a refresh is retried once like any lost answer). To cancel a call, interrupt the calling thread (Timeout.timeout,
+  #   Thread#raise): the request stops and nothing is retried.
   # - clock: a callable returning the current time in seconds (default: the system clock).
   # - clock_tolerance: seconds of skew accepted on exp, nbf and iat; default 30, kept within 0..120.
   # - logger: receives #warn when a token of a dropped token answer could not be revoked (default: Kernel#warn).
@@ -61,6 +66,7 @@ module Rakomi
     JWKS_REFRESH_INTERVAL = 30
     MAX_ACCESS_TOKEN_AGE = 3660
     RETRY_DEADLINE = 8
+    REFRESH_TIMEOUT = 6
     MAX_RETRY_AFTER = 120
     PLATFORM_AUDIENCE = "https://api.rakomi.com"
 
@@ -86,8 +92,8 @@ module Rakomi
 
     attr_reader :issuer, :client_id, :clock_tolerance
 
-    def initialize(issuer:, client_id: nil, client_secret: nil, client_auth_method: nil, http: nil, clock: nil,
-                   clock_tolerance: DEFAULT_CLOCK_TOLERANCE, logger: nil)
+    def initialize(issuer:, client_id: nil, client_secret: nil, client_auth_method: nil, http: nil, timeout: nil,
+                   clock: nil, clock_tolerance: DEFAULT_CLOCK_TOLERANCE, logger: nil)
       if issuer.nil? || (issuer.is_a?(String) && issuer.valid_encoding? && issuer.strip.empty?)
         raise ConfigurationError.new(Discoverer::MISSING_ISSUER, code: "config/missing_issuer")
       end
@@ -97,6 +103,8 @@ module Rakomi
       @client_id = optional_string(client_id, "client_id")
       @client_secret = optional_string(client_secret, "client_secret")
       @auth_method = auth_method(client_auth_method)
+      Deadline.new(timeout) unless timeout.nil?
+      @timeout = timeout
       @http = http
       @transport = http || Transport.new
       @clock = clock || -> { Process.clock_gettime(Process::CLOCK_REALTIME) }
@@ -509,12 +517,13 @@ module Rakomi
     # ── token endpoint ───────────────────────────────────────────────────────────────────────────────────────────
 
     def token_request(form)
-      post_form(discover.token_endpoint, form)
+      refresh = form["grant_type"] == "refresh_token"
+      post_form(discover.token_endpoint, form, @timeout || (refresh ? REFRESH_TIMEOUT : HTTPClient::DEFAULT_TIMEOUT))
     end
 
     # POSTs a form with the client's authentication (RFC 6749, section 2.3). Returns the Rakomi::Response, or nil when
     # no answer arrived.
-    def post_form(url, form)
+    def post_form(url, form, timeout = @timeout || HTTPClient::DEFAULT_TIMEOUT)
       headers = { "content-type" => "application/x-www-form-urlencoded", "accept" => "application/json" }
       form = form.dup
       case @auth_method
@@ -527,11 +536,19 @@ module Rakomi
       else
         form["client_id"] = @client_id
       end
-      response = @transport.call("POST", url, headers, URI.encode_www_form(form))
-      raise TypeError unless response.respond_to?(:status) && response.status.is_a?(Integer)
+      send_post(url, headers, URI.encode_www_form(form), timeout)
+    end
 
-      response
-    rescue StandardError
+    # One request under the client's total timeout, in a worker thread (Deadline#run). A failure of the transport
+    # and the time running out are a lost answer (nil); an interrupt of the calling thread is not caught here.
+    def send_post(url, headers, body, timeout)
+      Deadline.new(timeout).run do
+        response = @transport.call("POST", url, headers, body)
+        response.respond_to?(:status) && response.status.is_a?(Integer) ? response : nil
+      rescue StandardError
+        nil
+      end
+    rescue DeadlineExceeded
       nil
     end
 

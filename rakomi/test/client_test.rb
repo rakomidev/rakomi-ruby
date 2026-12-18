@@ -149,6 +149,56 @@ class ClientTest < Minitest::Test
     assert_equal 2, server.counts[TOKEN_URL]
   end
 
+  def hanging_server(release = nil)
+    Server.new(fixture) do |_form|
+      sleep 5
+      tokens("late")
+    end
+  end
+
+  def test_a_hung_token_endpoint_times_out_as_a_network_error
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    error = assert_raises(Rakomi::OAuthError) do
+      client(hanging_server, timeout: 0.3).exchange_code("c", code_verifier: "v" * 43, redirect_uri: "https://app.test/cb",
+                                                         nonce: "n")
+    end
+    assert_equal "oauth/network_error", error.code
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+  end
+
+  def test_a_hung_refresh_is_retried_once_then_outcome_unknown
+    server = hanging_server
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(Rakomi::RefreshOutcomeUnknownError) { client(server, timeout: 0.3).refresh_token("rt-1") }
+    assert_equal 2, server.counts[TOKEN_URL]
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+  end
+
+  def test_the_default_timeout_is_ten_seconds_and_a_bad_timeout_is_refused
+    assert_equal 10, Rakomi::HTTPClient::DEFAULT_TIMEOUT
+    assert_equal 6, Rakomi::Client::REFRESH_TIMEOUT
+    assert_operator Rakomi::Client::REFRESH_TIMEOUT, :<, Rakomi::Client::RETRY_DEADLINE
+    [0, -1, "3"].each do |bad|
+      assert_raises(Rakomi::ConfigurationError, bad.inspect) { client(Server.new(fixture) { tokens("x") }, timeout: bad) }
+    end
+  end
+
+  def test_an_interrupt_of_the_caller_is_not_retried
+    server = hanging_server
+    c = client(server)
+    c.discover
+    caller_thread = Thread.new do
+      c.refresh_token("rt-1")
+    rescue Interrupt, IOError => e
+      e
+    end
+    sleep 0.2 until server.counts[TOKEN_URL] == 1
+    caller_thread.raise(IOError, "cancelled")
+    assert_kind_of IOError, caller_thread.value
+    sleep 0.2
+    assert_equal 1, server.counts[TOKEN_URL]
+  end
+
   def test_discovery_is_kept_and_shared
     server = Server.new(fixture) { |_form| tokens("x") }
     c = client(server)
