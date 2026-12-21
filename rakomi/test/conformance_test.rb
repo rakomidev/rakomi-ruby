@@ -128,7 +128,9 @@ module Conformance
     end,
     "verify_access_token" => lambda do |client, input|
       args = input.except("token").transform_keys(&:to_sym)
-      { "claims" => client.verify_access_token(input["token"], **args) }
+      verified = client.verify_access_token(input["token"], **args)
+      { "claims" => verified.claims, "client_id" => verified.client_id, "user_id" => verified.user_id,
+        "is_m2m" => verified.m2m? }
     end
   }.freeze
 

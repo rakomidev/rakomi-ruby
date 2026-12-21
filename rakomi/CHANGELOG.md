@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Breaking: `verify_access_token` returns a frozen `Rakomi::VerifiedAccessToken` (`claims`, `client_id`, `user_id`, `m2m?`) instead of the claims Hash. Read the payload from `claims`. `user_id` is `sub` for a user token and nil for a machine-to-machine token (`m2m` true), whose `sub` names the client.
+- The client of an access token is its `client_id` claim (RFC 9068 section 2.2), else `azp` (OpenID Connect Core section 2). Two different ones are refused with the new code `token/client_id_conflict`, before any pin is read.
+- Breaking: a `client_id` or `azp` claim that is there but is not a non-empty string is refused with `token/missing_claims`.
+- Breaking: a machine-to-machine token (`m2m` true) that names no client (neither `client_id` nor `azp`) is refused with `token/missing_claims`.
+- `required_client_id:` is compared with that client, so a token that carries only `azp` can be pinned; a user token naming no client fails with `token/client_mismatch`.
+- Breaking: discovery refuses (`discovery/invalid_document`) a key set in which a key carries private key material (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`; RFC 7517 section 9.2).
+
 ## 0.6.0
 
 - Breaking: discovery refuses (`discovery/invalid_document`) a document whose `jwks_uri` or any `_endpoint` other than `authorization_endpoint` and `end_session_endpoint` (token, revocation, introspection, userinfo, device authorization, pushed authorization, ...) is not on the origin (scheme, host, port) the document was read from, so a client secret, a code or a token never goes to another host. A default port counts as the same origin (`https://x` and `https://x:443`). An issuer that publishes such an endpoint on another origin is now refused, not skipped.

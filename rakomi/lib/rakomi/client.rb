@@ -32,6 +32,27 @@ module Rakomi
     alias_method :to_s, :inspect
   end
 
+  # A verified access token (Client#verify_access_token). claims is the token's payload (a frozen Hash); client_id is
+  # the client the token was issued to (`client_id`, RFC 9068 section 2.2, else `azp`, OpenID Connect Core section 2);
+  # user_id is `sub` for a user token and nil for a machine-to-machine token (`m2m` true), whose `sub` names the
+  # client, not a user.
+  VerifiedAccessToken = Struct.new(:claims, :client_id, :user_id, :m2m, keyword_init: true) do
+    def initialize(**)
+      super
+      freeze
+    end
+
+    def m2m?
+      m2m
+    end
+    alias_method :is_m2m, :m2m?
+
+    def inspect
+      "#<struct Rakomi::VerifiedAccessToken client_id=#{client_id.inspect} user_id=#{user_id.inspect} m2m=#{m2m.inspect}>"
+    end
+    alias_method :to_s, :inspect
+  end
+
   # A client of one Rakomi issuer: the authorization code flow with PKCE, the callback check, the code exchange,
   # refresh with rotation, revocation, RP-initiated logout and access-token verification for a resource server.
   # Safe to share between threads.
@@ -263,7 +284,10 @@ module Rakomi
       EndSessionRequest.new(url: with_query(endpoint, params), state: state)
     end
 
-    # Verifies an access token for a resource server and returns its claims (a Hash). With `audience`, `aud` must
+    # Verifies an access token for a resource server and returns a Rakomi::VerifiedAccessToken (claims, client_id,
+    # user_id, m2m?). The client is the `client_id` claim, else `azp`; a claim that is there must be a non-empty
+    # string and two different ones are refused (token/client_id_conflict) before any pin is read. A machine-to-machine
+    # token (`m2m` true) must name its client. With `audience`, `aud` must
     # equal it exactly (the resource your API is registered as). Without it, `aud` must be the Rakomi platform
     # audience and required_tenant_id is mandatory. required_client_id pins the client the token was issued to.
     # Raises Rakomi::TokenError or Rakomi::ConfigurationError.
@@ -280,6 +304,10 @@ module Rakomi
       unless aud.is_a?(String) && aud == (audience || PLATFORM_AUDIENCE)
         raise token_error("the token is not for this audience", "token/invalid_audience")
       end
+      token_client_id = resolve_token_client_id(claims)
+      m2m = claims["m2m"] == true
+      raise token_error("a machine-to-machine token names no client", "token/missing_claims") if m2m && token_client_id.nil?
+
       required = %w[sub tenant_id exp iat jti]
       required << "sid" unless claims["m2m"] == true
       # A guest token (anonymous sign-in, is_anonymous the JSON boolean true) has no email until the account is claimed.
@@ -305,11 +333,11 @@ module Rakomi
       if required_tenant_id && claims["tenant_id"] != required_tenant_id
         raise token_error("the token is for another tenant", "token/tenant_mismatch")
       end
-      if required_client_id && claims["client_id"] != required_client_id
+      if required_client_id && token_client_id != required_client_id
         raise token_error("the token was issued to another client", "token/client_mismatch")
       end
 
-      claims
+      VerifiedAccessToken.new(claims: claims.freeze, client_id: token_client_id, user_id: m2m ? nil : claims["sub"], m2m: m2m)
     end
 
     private
@@ -472,6 +500,18 @@ module Rakomi
         end
       end
       claims
+    end
+
+    # The client the token was issued to: `client_id`, else `azp`. A claim that is there (even null) is a non-empty
+    # string; two different ones conflict. nil when the token names no client.
+    def resolve_token_client_id(claims)
+      values = %w[client_id azp].select { |name| claims.key?(name) }.map { |name| claims[name] }
+      unless values.all? { |value| value.is_a?(String) && !value.empty? }
+        raise token_error("client_id and azp, when present, must be non-empty strings", "token/missing_claims")
+      end
+      raise token_error("client_id and azp name different clients", "token/client_id_conflict") if values.uniq.size > 1
+
+      values.first
     end
 
     def require_claims!(claims, names)
