@@ -265,6 +265,44 @@ class ClientTest < Minitest::Test
     assert_equal 2, server.counts[JWKS_URL]
   end
 
+  def verified(id, **pins)
+    v = vector(id)
+    c = Rakomi::Client.new(issuer: ISSUER, http: Server.new(fixture) { |_form| raise IOError }, clock: -> { v["now"] })
+    c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"], **pins)
+  end
+
+  def test_a_verified_user_token_is_a_frozen_value_with_the_user_id
+    t = verified("verify/user-token-shape")
+    assert_kind_of Rakomi::VerifiedAccessToken, t
+    assert t.frozen?
+    assert t.claims.frozen?
+    assert_equal "user-1", t.user_id
+    assert_equal "client-1", t.client_id
+    refute t.m2m?
+    assert_equal "user-1", t.claims["sub"]
+  end
+
+  def test_a_verified_m2m_token_has_no_user_id_though_it_has_a_sub
+    t = verified("verify/m2m-token-shape")
+    assert t.m2m?
+    assert_nil t.user_id
+    assert_equal "client-1", t.client_id
+    assert_equal "client-1", t.claims["sub"]
+  end
+
+  def test_the_client_pin_is_compared_with_the_resolved_client_id
+    assert_equal "client-1", verified("verify/client-id-from-azp", required_client_id: "client-1").client_id
+    err = assert_raises(Rakomi::TokenError) { verified("verify/client-id-from-azp", required_client_id: "other") }
+    assert_equal "token/client_mismatch", err.code
+  end
+
+  def test_a_client_id_conflict_is_refused_whatever_the_pins
+    err = assert_raises(Rakomi::TokenError) { verified("verify/client-id-conflict", required_client_id: "other") }
+    assert_equal "token/client_id_conflict", err.code
+    err = assert_raises(Rakomi::TokenError) { verified("verify/client-id-conflict", required_tenant_id: "nope") }
+    assert_equal "token/client_id_conflict", err.code
+  end
+
   def test_authorization_requests_are_fresh_every_time
     c = client(Server.new(fixture) { |_form| raise IOError })
     a = c.build_authorization_request(redirect_uri: "https://app.test/cb")

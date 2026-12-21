@@ -120,14 +120,22 @@ error) and does not change the error; a token that is empty or not a string is n
 ## Verify access tokens in your API
 
 ```ruby
-claims = client.verify_access_token(bearer_token, audience: "https://api.example.com")
-claims["sub"]
-claims["tenant_id"]
+token = client.verify_access_token(bearer_token, audience: "https://api.example.com")
+token.user_id    # `sub` of a user token; nil for a machine-to-machine token
+token.client_id  # the client the token was issued to
+token.m2m?       # true for a machine-to-machine token
+token.claims["tenant_id"]
 ```
+
+`verify_access_token` returns a frozen `Rakomi::VerifiedAccessToken` with `claims` (the payload, a Hash),
+`client_id`, `user_id` and `m2m?`. The client is the `client_id` claim (RFC 9068 section 2.2), else `azp` (OpenID
+Connect Core section 2). A claim that is there must be a non-empty string (`token/missing_claims`), and two different
+ones are refused (`token/client_id_conflict`) before any pin is read. A machine-to-machine token (`m2m` true) must
+name its client; its `sub` is the client, so `user_id` is nil.
 
 - `audience:` the resource your API is known as; `aud` must be exactly that string.
 - Without `audience:`, `aud` must be the Rakomi platform audience and `required_tenant_id:` is mandatory.
-- `required_client_id:` also pins the client the token was issued to.
+- `required_client_id:` also pins the client the token was issued to (compared with `client_id`, else `azp`; a user token that names no client is `token/client_mismatch`; a machine-to-machine token that names no client is already refused as `token/missing_claims`).
 
 Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The key is chosen by `kid` from the
 issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
@@ -147,7 +155,7 @@ Every failure is a `Rakomi::Error` with a stable `code`, compared by your code:
 | `Rakomi::StateMismatchError` | `state/mismatch` |
 | `Rakomi::OAuthError` | `oauth/<error>` as the server sent it (`oauth/invalid_grant`, `oauth/invalid_client`, `oauth/access_denied`, …; an unknown one as `oauth/server_error`), `oauth/issuer_mismatch`, `oauth/invalid_token_response`, `oauth/network_error`, `oauth/temporarily_unavailable` |
 | `Rakomi::RefreshOutcomeUnknownError` | `auth/refresh_outcome_unknown` |
-| `Rakomi::TokenError` | `token/malformed`, `token/invalid_algorithm`, `token/invalid_signature`, `token/invalid_issuer`, `token/invalid_audience`, `token/invalid_type`, `token/expired`, `token/not_yet_valid`, `token/missing_claims`, `token/revoked`, `token/tenant_mismatch`, `token/client_mismatch`, `token/invalid_nonce`, `token/invalid_dpop_proof`, `jwks/fetch_failed`, `jwks/no_matching_key`, `auth/environment_mismatch` |
+| `Rakomi::TokenError` | `token/malformed`, `token/invalid_algorithm`, `token/invalid_signature`, `token/invalid_issuer`, `token/invalid_audience`, `token/invalid_type`, `token/expired`, `token/not_yet_valid`, `token/missing_claims`, `token/revoked`, `token/tenant_mismatch`, `token/client_mismatch`, `token/client_id_conflict`, `token/invalid_nonce`, `token/invalid_dpop_proof`, `jwks/fetch_failed`, `jwks/no_matching_key`, `auth/environment_mismatch` |
 
 When the server answered, the error also has `status`, `error`, `error_description`, `request_id` and
 `retry_after_seconds`. Messages never contain the client secret, a code, a PKCE verifier or a token.

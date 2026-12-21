@@ -154,6 +154,9 @@ module Rakomi
       id_token_signing_alg_values_supported
     ]).freeze
 
+    # JWK members that hold private key material: d, p, q, dp, dq, qi, oth (RSA and EC private keys), k (symmetric key).
+    PRIVATE_KEY_MEMBERS = %w[d p q dp dq qi oth k].freeze
+
     # Fields that, when present, must be arrays of strings.
     STRING_ARRAY_FIELDS = %w[
       response_types_supported
@@ -486,6 +489,13 @@ module Rakomi
       raise DiscoveryError.new("jwks has no keys array", code: "discovery/invalid_document") unless keys.is_a?(Array)
       raise DiscoveryError.new("jwks has no keys", code: "discovery/invalid_document") if keys.empty?
       raise DiscoveryError.new("jwks holds an entry that is not an object", code: "discovery/invalid_document") unless keys.all?(Hash)
+
+      # A public key set never holds private key material (RFC 7517 section 9.2; RFC 7518 sections 6.2.2, 6.3.2, 6.4):
+      # one that does is refused as a whole.
+      keys.each do |key|
+        member = PRIVATE_KEY_MEMBERS.find { |name| key.key?(name) }
+        raise DiscoveryError.new("a key of jwks carries the private member #{member.inspect}", code: "discovery/invalid_document") if member
+      end
     end
   end
 end

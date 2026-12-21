@@ -308,6 +308,22 @@ class DiscoverTest < Minitest::Test
     assert_refused(/jwks has no keys/) { Rakomi.discover(ISSUER, http: http(configuration, { "keys" => [] })) }
   end
 
+  def test_refuses_a_key_set_where_a_key_carries_a_private_member
+    %w[d p q dp dq qi oth k].each do |member|
+      jwks = { "keys" => [{ "kty" => "RSA", "kid" => "a", "n" => "AQAB", "e" => "AQAB" },
+                          { "kty" => "RSA", "kid" => "b", "n" => "AQAB", "e" => "AQAB", member => "AQAB" }] }
+      error = assert_raises(Rakomi::DiscoveryError, member) { Rakomi.discover(ISSUER, http: http(configuration, jwks)) }
+      assert_equal "discovery/invalid_document", error.code
+      assert_match(/private member/, error.message)
+      refute_includes error.message, "AQAB"
+    end
+  end
+
+  def test_accepts_a_key_set_of_public_keys_only
+    jwks = { "keys" => [{ "kty" => "RSA", "kid" => "a", "n" => "AQAB", "e" => "AQAB" }] }
+    assert_equal jwks, Rakomi.discover(ISSUER, http: http(configuration, jwks)).jwks
+  end
+
   def test_refuses_jwks_without_keys_array
     assert_refused(/no keys array/) { Rakomi.discover(ISSUER, http: http(configuration, { "keys" => "x" })) }
   end
