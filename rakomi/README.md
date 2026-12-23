@@ -174,7 +174,10 @@ read or write, reads at most 1 MiB, and accepts `https` only (plain `http` only 
 lookup, connect, TLS, headers and body), also for your own transport. Without it a request may take 10 seconds, and
 a refresh-token grant 6, so that the one retry of a lost refresh answer (within 8 seconds) still fits the 10 seconds
 the server keeps a rotation. A request that runs out of time is a lost answer (`oauth/network_error`). To cancel a
-call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing is retried.
+call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing is retried. The same `timeout`
+(default 10 seconds) bounds the client's discovery: each read of the metadata document and its key set as a
+whole (`discovery/timeout`), and each later read of the key set (`jwks/fetch_failed`). A read that fails or runs
+out of time is never kept; the next call reads again.
 
 ## Discovery
 
@@ -182,7 +185,7 @@ call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing 
 Server Metadata (RFC 8414, `https://host/.well-known/oauth-authorization-server/t/tn_...` for the issuer
 `https://host/t/tn_...`) and, when that cannot be fetched or is not a JSON object, its OpenID Connect discovery
 document (`https://host/t/tn_.../.well-known/openid-configuration`), then the key set at `jwks_uri`. `timeout` bounds
-the whole call. A document that is a JSON object must pass these checks, or discovery stops without trying the next
+the whole call (for `client.discover`, the `timeout` of `Rakomi::Client.new`). A document that is a JSON object must pass these checks, or discovery stops without trying the next
 URL:
 
 - it names exactly the issuer passed in (checked first; `discovery/issuer_mismatch`);

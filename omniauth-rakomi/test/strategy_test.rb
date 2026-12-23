@@ -21,7 +21,7 @@ class FakeIssuer
   KEY = OpenSSL::PKey::RSA.new(2048)
 
   attr_reader :requests
-  attr_accessor :token_answer, :revocation_status, :nonce_override, :end_session
+  attr_accessor :token_answer, :revocation_status, :nonce_override, :end_session, :metadata_delay
 
   def initialize(client_id: "client-1", client_secret: "s3cr%t /+")
     @client_id = client_id
@@ -61,6 +61,7 @@ class FakeIssuer
 
   def call(method, url, headers, body)
     @requests << { method: method, url: url, headers: headers, form: URI.decode_www_form(body.to_s).to_h }
+    sleep metadata_delay if metadata_delay && url.include?("/.well-known/oauth-authorization-server/")
     case url
     when "https://issuer.test/.well-known/oauth-authorization-server/t/tn_test" then json(200, metadata)
     when "#{ISSUER}/.well-known/jwks.json" then json(200, jwks)
@@ -287,7 +288,8 @@ class StrategyTest < Minitest::Test
     @issuer.token_answer = ->(answer) { answer.except(:id_token).merge(access_token: "at-dropped", refresh_token: "rt-dropped") }
     location = sign_in
     client = OmniAuth::Rakomi::Clients.fetch(issuer: FakeIssuer::ISSUER, client_id: "client-1", client_secret: "s3cr%t /+",
-                                             client_auth_method: nil, clock_tolerance: 30, http: @issuer)
+                                             client_auth_method: nil, clock_tolerance: 30, timeout: nil,
+                                             http: @issuer)
     tried = []
     client.define_singleton_method(:revoke_token) do |token, **|
       tried << token
@@ -343,6 +345,23 @@ class StrategyTest < Minitest::Test
     error = assert_raises(OmniAuth::Rakomi::ConfigurationError) { post "/auth/rakomi" }
     assert_equal :invalid_issuer, error.reason
     assert_empty @issuer.requests
+  end
+
+  def test_the_timeout_option_bounds_discovery
+    @options[:timeout] = 0.3
+    @issuer.metadata_delay = 5
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    post "/auth/rakomi"
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+    assert_equal "discovery_failed", failure
+    @issuer.metadata_delay = nil
+    sign_in
+  end
+
+  def test_a_bad_timeout_is_refused
+    @options[:timeout] = 0
+    error = assert_raises(OmniAuth::Rakomi::ConfigurationError) { post "/auth/rakomi" }
+    assert_equal :invalid_option, error.reason
   end
 
   def test_an_issuer_from_the_setup_phase_is_checked
