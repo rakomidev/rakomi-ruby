@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New option `timeout` (seconds), passed to `Rakomi::Client.new(timeout:)`: it bounds each request to the token or revocation endpoint and each discovery or key set read. Default: the rakomi gem's (10 s, at most 6 s for a refresh). An invalid value is refused like any other invalid option.
+
 ## 0.6.0
 
 Released with the rakomi gem 0.6.0, which it now requires.

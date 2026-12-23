@@ -43,6 +43,7 @@ end
 | `post_logout_redirect_uri` | none | Where the issuer sends the browser after sign-out. |
 | `logout_path` | `/auth/rakomi/logout` | |
 | `clock_tolerance` | `30` | Seconds of clock skew accepted on the ID token. |
+| `timeout` | `10` | Seconds for each request to the token or revocation endpoint (a refresh at most 6) and for each discovery or key set read, as `Rakomi::Client.new(timeout:)`. |
 
 A sign-in request (`POST /auth/rakomi`) may carry `prompt`, `login_hint`, `ui_locales`, `max_age` and `acr_values`;
 they are passed on to the authorization request. OmniAuth 2 starts the flow only on a POST; protect it against CSRF

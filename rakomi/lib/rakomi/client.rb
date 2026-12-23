@@ -75,6 +75,9 @@ module Rakomi
   #   (within 8 s of the first send) still fits the 10 s the server keeps a lost rotation. A request that runs out
   #   of time is a lost answer: oauth/network_error (a refresh is retried once like any lost answer). To cancel a call, interrupt the calling thread (Timeout.timeout,
   #   Thread#raise): the request stops and nothing is retried.
+  #   The same value (default 10) bounds each discovery read as a whole (the metadata document and its key set:
+  #   discovery/timeout from #discover) and each later read of the key set (jwks/fetch_failed from
+  #   verify_access_token). A read that fails or runs out of time is never kept: the next call reads again.
   # - clock: a callable returning the current time in seconds (default: the system clock).
   # - clock_tolerance: seconds of skew accepted on exp, nbf and iat; default 30, kept within 0..120.
   # - logger: receives #warn when a token of a dropped token answer could not be revoked (default: Kernel#warn).
@@ -146,7 +149,8 @@ module Rakomi
     alias to_s inspect
 
     # The issuer's metadata (RFC 8414, then OpenID Connect discovery) and key set, kept for 300 s. Concurrent calls
-    # that miss share one discovery. Raises Rakomi::DiscoveryError.
+    # that miss share one discovery. The client's timeout bounds the whole read. A read that fails or runs out of
+    # time is not kept. Raises Rakomi::DiscoveryError (discovery/timeout when the time is up).
     def discover
       @discovery_mutex.synchronize do
         cached, expires_at = @discovery
@@ -394,10 +398,17 @@ module Rakomi
 
     # ── discovery and keys ───────────────────────────────────────────────────────────────────────────────────────
 
+    # One discovery read (the metadata document and its key set) under one deadline: the client's timeout, else
+    # HTTPClient::DEFAULT_TIMEOUT. A read that fails or runs out of time raises and is never kept.
     def run_discovery
-      return Rakomi.discover(@issuer) unless @http
+      return Rakomi.discover(@issuer, timeout: client_timeout) unless @http
 
-      Rakomi.discover(@issuer, http: DiscoveryAdapter.new(@http))
+      Rakomi.discover(@issuer, timeout: client_timeout, http: DiscoveryAdapter.new(@http))
+    end
+
+    # The client's timeout, else HTTPClient::DEFAULT_TIMEOUT.
+    def client_timeout
+      @timeout || HTTPClient::DEFAULT_TIMEOUT
     end
 
     # The discovery transport contract (#get) over a Rakomi::Transport-shaped one.
@@ -445,7 +456,7 @@ module Rakomi
     end
 
     def fetch_jwks(discovery)
-      deadline = Deadline.new(HTTPClient::DEFAULT_TIMEOUT)
+      deadline = Deadline.new(client_timeout)
       http = @http ? DiscoveryAdapter.new(@http) : HTTPClient.new(deadline: deadline)
       jwks, max_age = Discoverer.fetch_jwks(http, deadline, discovery.jwks_uri)
       jwks_entry(jwks, max_age)
@@ -564,13 +575,13 @@ module Rakomi
     # A refresh never runs longer than REFRESH_TIMEOUT, whatever the caller's timeout: the retry of a lost answer
     # must still fit the server's rotation window.
     def limit(refresh)
-      base = @timeout || HTTPClient::DEFAULT_TIMEOUT
+      base = client_timeout
       refresh ? [base, REFRESH_TIMEOUT].min : base
     end
 
     # POSTs a form with the client's authentication (RFC 6749, section 2.3). Returns the Rakomi::Response, or nil when
     # no answer arrived.
-    def post_form(url, form, timeout = @timeout || HTTPClient::DEFAULT_TIMEOUT)
+    def post_form(url, form, timeout = client_timeout)
       headers = { "content-type" => "application/x-www-form-urlencoded", "accept" => "application/json" }
       form = form.dup
       case @auth_method

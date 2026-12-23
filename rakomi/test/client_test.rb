@@ -25,13 +25,14 @@ class ClientTest < Minitest::Test
   # Serves the discovery fixture and answers the token endpoint with `token_answer` (a block), counting requests.
   # The revocation endpoint answers `revocation_status` (none: no answer arrives) and records each request.
   class Server
-    attr_reader :counts, :revocations
+    attr_reader :counts, :revocations, :delays
     attr_accessor :revocation_status
 
     def initialize(fixture, &token_answer)
       @fixture = fixture["exchanges"]
       @token_answer = token_answer
       @counts = Hash.new(0)
+      @delays = {}
       @revocations = []
       @revocation_status = nil
       @mutex = Mutex.new
@@ -39,6 +40,7 @@ class ClientTest < Minitest::Test
 
     def call(method, url, headers, body)
       @mutex.synchronize { @counts[url] += 1 }
+      sleep @delays[url] if @delays.key?(url)
       if url == REVOKE_URL
         @revocations << { headers: headers, form: URI.decode_www_form(body).to_h }
         raise IOError, "no answer" unless revocation_status
@@ -248,6 +250,57 @@ class ClientTest < Minitest::Test
     c.mono = 31.0
     assert_raises(Rakomi::TokenError) { c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"]) }
     assert_equal 2, server.counts[JWKS_URL]
+  end
+
+  METADATA_URL = "https://issuer.test/.well-known/oauth-authorization-server/t/tn_test"
+
+  def elapsed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+  ensure
+    @elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  def test_the_client_timeout_bounds_discovery_and_a_read_cut_short_is_not_kept
+    server = Server.new(fixture) { |_form| tokens("x") }
+    server.delays[METADATA_URL] = 5
+    c = client(server, timeout: 0.3)
+    error = assert_raises(Rakomi::DiscoveryError) { elapsed { c.discover } }
+    assert_equal "discovery/timeout", error.code
+    assert_operator @elapsed, :<, 3
+    server.delays.clear
+    assert_equal ISSUER, c.discover.issuer
+    assert_equal 2, server.counts[METADATA_URL]
+  end
+
+  def test_one_deadline_covers_the_whole_discovery_read
+    server = Server.new(fixture) { |_form| tokens("x") }
+    server.delays[METADATA_URL] = 1
+    server.delays[JWKS_URL] = 1
+    error = assert_raises(Rakomi::DiscoveryError) { elapsed { client(server, timeout: 1.4).discover } }
+    assert_equal "discovery/timeout", error.code
+    assert_operator @elapsed, :<, 1.9
+    assert_equal ISSUER, client(server, timeout: 2.5).discover.issuer
+  end
+
+  def test_the_client_timeout_bounds_the_key_set_read_and_a_read_cut_short_is_not_kept
+    v = vector("verify/rs256-mode-a")
+    short = fixture
+    short["exchanges"][1]["response"]["headers"]["cache-control"] = "public, max-age=60"
+    server = Server.new(short) { |_form| raise IOError }
+    c = SteppedClient.new(issuer: ISSUER, http: server, clock: -> { v["now"] }, timeout: 0.3)
+    c.mono = 0.0
+    c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"])
+    c.mono = 61.0
+    server.delays[JWKS_URL] = 5
+    error = assert_raises(Rakomi::TokenError) do
+      elapsed { c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"]) }
+    end
+    assert_equal "jwks/fetch_failed", error.code
+    assert_operator @elapsed, :<, 3
+    server.delays.clear
+    c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"])
+    assert_equal 3, server.counts[JWKS_URL]
   end
 
   def test_the_key_set_is_fetched_again_after_its_max_age

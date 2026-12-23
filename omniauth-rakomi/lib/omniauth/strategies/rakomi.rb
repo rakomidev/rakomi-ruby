@@ -82,6 +82,9 @@ module OmniAuth
       # acr_values).
       option :authorize_params, {}
       option :clock_tolerance, ::Rakomi::Client::DEFAULT_CLOCK_TOLERANCE
+      # Seconds, as Rakomi::Client.new(timeout:): each request to the token or revocation endpoint and each
+      # discovery or key set read. nil for the client's default (10, at most 6 for a refresh).
+      option :timeout, nil
       # A transport with the contract of Rakomi::Transport; nil for the built-in one.
       option :http, nil
 
@@ -217,7 +220,7 @@ module OmniAuth
         OmniAuth::Rakomi::Clients.fetch(
           issuer: options.issuer, client_id: options.client_id, client_secret: options.client_secret,
           client_auth_method: options.client_auth_method&.to_s, clock_tolerance: options.clock_tolerance,
-          http: options.http
+          timeout: options.timeout, http: options.http
         )
       end
 
