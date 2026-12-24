@@ -180,6 +180,13 @@ Every failure is a `Rakomi::Error` with a stable `code`, compared by your code:
 When the server answered, the error also has `status`, `error`, `error_description`, `request_id` and
 `retry_after_seconds`. Messages never contain the client secret, a code, a PKCE verifier or a token.
 
+## A private certificate authority
+
+The built-in transport verifies certificates with the default roots of the OpenSSL that Ruby uses. When your issuer
+is behind a private authority, such as a company's own, set the environment variable `SSL_CERT_FILE` to a PEM file. It
+replaces the default file for the whole process, it does not add to it: put your authority and the public ones you need
+into that one file.
+
 ## Your own transport
 
 `Rakomi::Client.new(..., http: transport)` replaces the built-in `net/http` transport. `transport.call(method, url,
