@@ -264,11 +264,14 @@ class ClientTest < Minitest::Test
   def test_the_client_timeout_bounds_discovery_and_a_read_cut_short_is_not_kept
     server = Server.new(fixture) { |_form| tokens("x") }
     server.delays[METADATA_URL] = 5
-    c = client(server, timeout: 0.3)
+    c = SteppedClient.new(issuer: ISSUER, http: server, timeout: 0.3)
     error = assert_raises(Rakomi::DiscoveryError) { elapsed { c.discover } }
     assert_equal "discovery/timeout", error.code
     assert_operator @elapsed, :<, 3
     server.delays.clear
+    assert_raises(Rakomi::DiscoveryError) { c.discover } # the failure answers the next 5 seconds
+    assert_equal 1, server.counts[METADATA_URL]
+    c.mono = 6.0
     assert_equal ISSUER, c.discover.issuer
     assert_equal 2, server.counts[METADATA_URL]
   end
@@ -299,6 +302,7 @@ class ClientTest < Minitest::Test
     assert_equal "jwks/fetch_failed", error.code
     assert_operator @elapsed, :<, 3
     server.delays.clear
+    c.mono = 67.0
     c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"])
     assert_equal 3, server.counts[JWKS_URL]
   end
@@ -316,6 +320,318 @@ class ClientTest < Minitest::Test
     c.mono = 61.0
     c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"])
     assert_equal 2, server.counts[JWKS_URL]
+  end
+
+  # Verifies the user token of the vectors; the server's `answering` false makes the issuer give no answer.
+  def verify_user(c)
+    @user_token ||= vector("verify/user-token-shape")["input"]
+    c.verify_access_token(@user_token["token"], audience: @user_token["audience"])
+  end
+
+  class SilentServer < Server
+    attr_writer :silent
+
+    def call(method, url, headers, body)
+      answer = super
+      raise IOError, "no answer" if @silent&.include?(url)
+
+      answer
+    end
+  end
+
+  def recording_logger
+    Struct.new(:lines) { def warn(line) = lines << line }.new([])
+  end
+
+  def test_keys_are_read_again_after_5_minutes_and_outlive_an_issuer_that_does_not_answer
+    full = fixture
+    full["exchanges"][1]["response"]["headers"]["cache-control"] = "public, max-age=600"
+    server = SilentServer.new(full) { |_form| raise IOError }
+    logger = recording_logger
+    now = vector("verify/user-token-shape")["now"]
+    c = SteppedClient.new(issuer: ISSUER, http: server, clock: -> { now }, logger: logger)
+    { 0.0 => 1, 299.0 => 1, 301.0 => 2 }.each do |at, reads|
+      c.mono = at
+      2.times { verify_user(c) }
+      assert_equal reads, server.counts[JWKS_URL], "at #{at}"
+    end
+    assert_equal 1, server.counts[METADATA_URL]
+    assert_empty logger.lines
+    # From here on the issuer does not answer: the keys read at 301 s are good for their 600 s.
+    server.silent = [METADATA_URL, JWKS_URL]
+    { 602.0 => 3, 631.0 => 3, 633.0 => 4 }.each do |at, reads|
+      c.mono = at
+      2.times { verify_user(c) }
+      assert_equal reads, server.counts[JWKS_URL], "at #{at}" # asked at most once per 30 s
+    end
+    assert_equal 2, logger.lines.size
+    assert_match(/keys kept are used/, logger.lines.first)
+    c.mono = 902.0
+    asked = server.counts[METADATA_URL]
+    2.times { assert_equal "discovery/failed", assert_raises(Rakomi::DiscoveryError) { verify_user(c) }.code }
+    assert_equal asked + 1, server.counts[METADATA_URL]
+  end
+
+  def test_one_thread_reads_old_keys_again_while_the_others_use_them
+    server = SilentServer.new(fixture) { |_form| raise IOError }
+    c = SteppedClient.new(issuer: ISSUER, http: server, clock: -> { vector("verify/user-token-shape")["now"] },
+                          logger: recording_logger)
+    c.mono = 0.0
+    verify_user(c)
+    server.silent = [JWKS_URL]
+    server.delays[JWKS_URL] = 0.6
+    c.mono = 301.0
+    times = Array.new(8) do
+      Thread.new do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        verify_user(c)
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
+    end.map(&:value)
+    assert_equal 1, times.count { |seconds| seconds > 0.5 }
+    assert_equal 2, server.counts[JWKS_URL]
+  end
+
+  def fail_together(count = 10)
+    errors = nil
+    elapsed do
+      errors = Array.new(count) { Thread.new { yield && nil rescue $! } }.map(&:value) # rubocop:disable Style/RescueModifier
+    end
+    assert_equal count, errors.map(&:object_id).uniq.size
+    assert_operator @elapsed, :<, 1
+    errors.map(&:code).uniq
+  end
+
+  def test_threads_that_waited_for_a_failed_read_share_its_failure
+    short = fixture
+    short["exchanges"][1]["response"]["headers"]["cache-control"] = "max-age=60"
+    server = SilentServer.new(short) { |_form| raise IOError }
+    server.delays.merge!(METADATA_URL => 0.2, JWKS_URL => 0.2)
+    server.silent = [METADATA_URL]
+    c = stepped(server, vector("verify/user-token-shape")["now"])
+    assert_equal ["discovery/failed"], fail_together { c.discover }
+    assert_equal 1, server.counts[METADATA_URL]
+    # The issuer is asked again after 5 seconds, not before.
+    server.silent = []
+    c.mono = 4.0
+    assert_raises(Rakomi::DiscoveryError) { c.discover }
+    assert_equal 1, server.counts[METADATA_URL]
+    c.mono = 6.0
+    verify_user(c)
+    # Discovery is still kept, the keys are not.
+    server.silent = [JWKS_URL]
+    c.mono = 67.0
+    assert_equal ["jwks/fetch_failed"], fail_together { verify_user(c) }
+    assert_equal 2, server.counts[JWKS_URL]
+    server.silent = []
+    c.mono = 73.0
+    assert_equal "user-1", verify_user(c).user_id
+  end
+
+  def test_a_failed_read_for_an_unknown_kid_counts_as_the_read_of_30_seconds
+    v = vector("verify/unknown-kid")
+    server = SilentServer.new(fixture) { |_form| raise IOError }
+    c = stepped(server, v["now"])
+    codes = lambda do
+      Array.new(2) do
+        assert_raises(Rakomi::TokenError) { c.verify_access_token(v["input"]["token"], audience: v["input"]["audience"]) }.code
+      end
+    end
+    assert_equal ["jwks/no_matching_key"] * 2, codes.call
+    server.silent = [JWKS_URL]
+    c.mono = 31.0
+    assert_equal ["jwks/fetch_failed", "jwks/no_matching_key"], codes.call
+    assert_equal 2, server.counts[JWKS_URL]
+    assert_equal "user-1", verify_user(c).user_id
+  end
+
+  # Signs with the vectors' own test key.
+  def signed(header, claims = {})
+    jwk = JSON.parse(File.read(File.join(DIR, "keys.json")))["keys"]["rsa-rs256"]["private"]
+    number = ->(name) { OpenSSL::ASN1::Integer(OpenSSL::BN.new(jwk[name].tr("-_", "+/").unpack1("m"), 2)) }
+    key = OpenSSL::PKey::RSA.new(
+      OpenSSL::ASN1::Sequence([OpenSSL::ASN1::Integer(0), *%w[n e d p q dp dq qi].map(&number)]).to_der
+    )
+    now = vector("verify/user-token-shape")["now"]
+    payload = { iss: ISSUER, sub: "user-1", aud: "https://api.example.test", tenant_id: "t", client_id: "client-1",
+                email: "u@example.test", sid: "s", rkm_env: "live", iat: now - 60, exp: now + 840, jti: "j" }.merge(claims)
+    input = [{ alg: "RS256", kid: "rsa-rs256", typ: "at+jwt" }.merge(header), payload].map do |part|
+      [JSON.generate(part)].pack("m0").tr("+/", "-_").delete("=")
+    end.join(".")
+    "#{input}.#{[key.sign("SHA256", input)].pack("m0").tr("+/", "-_").delete("=")}"
+  end
+
+  def test_a_critical_header_extension_is_refused
+    c = stepped(Server.new(fixture) { |_form| raise IOError }, vector("verify/user-token-shape")["now"])
+    assert_equal "user-1", c.verify_access_token(signed({}), audience: "https://api.example.test").user_id
+    [["exp"], [], nil].each do |crit|
+      error = assert_raises(Rakomi::TokenError) do
+        c.verify_access_token(signed({ crit: crit }), audience: "https://api.example.test")
+      end
+      assert_equal "token/malformed", error.code
+    end
+  end
+
+  def test_a_guest_is_anonymous_only_by_the_json_true
+    c = stepped(Server.new(fixture) { |_form| raise IOError }, vector("verify/user-token-shape")["now"])
+    guest = c.verify_access_token(signed({}, is_anonymous: true, email: nil), audience: "https://api.example.test")
+    user = c.verify_access_token(signed({}, is_anonymous: 1), audience: "https://api.example.test")
+    assert_equal [true, false], [guest.anonymous?, user.anonymous?]
+  end
+
+  def test_an_rsa_key_with_a_weak_exponent_matches_nothing
+    # 1, 3, 65535 and 65538; AAEAAQ is 65537 with a leading zero.
+    { "AQ" => false, "Aw" => false, "AP__" => false, "AQAC" => false, "AAEAAQ" => true }.each do |exponent, usable|
+      weak = fixture
+      weak["exchanges"][1]["response"]["body"]["keys"].each { |key| key["e"] = exponent if key["kid"] == "rsa-rs256" }
+      c = stepped(Server.new(weak) { |_form| raise IOError }, vector("verify/user-token-shape")["now"])
+      verify = -> { c.verify_access_token(signed({}), audience: "https://api.example.test") }
+      if usable
+        assert_equal "user-1", verify.call.user_id
+      else
+        assert_equal "jwks/no_matching_key", assert_raises(Rakomi::TokenError) { verify.call }.code, exponent
+      end
+    end
+  end
+
+  def test_a_repeated_callback_parameter_is_refused
+    c = client(Server.new(fixture) { |_form| raise IOError })
+    iss = URI.encode_www_form_component(ISSUER)
+    ["code=c", "state=s", "iss=#{iss}", "c%6Fde=other"].each do |repeated|
+      error = assert_raises(Rakomi::OAuthError) do
+        c.validate_callback("code=c&state=s&iss=#{iss}&#{repeated}", expected_state: "s")
+      end
+      assert_equal "oauth/invalid_request", error.code
+    end
+    assert_equal "c", c.validate_callback("?code=c&state=s&iss=#{iss}&x=1&x=2", expected_state: "s")
+  end
+
+  # ── a refresh that never left ──
+
+  def refresh_code(c)
+    assert_raises(Rakomi::Error) { c.refresh_token("rt-1") }.code
+  end
+
+  def test_a_refresh_a_transport_did_not_send_keeps_its_token
+    asked = 0
+    c = client(Server.new(fixture) { |_form| (asked += 1) && raise(Rakomi::Transport::NotSent) })
+    assert_equal "oauth/network_error", refresh_code(c)
+    assert_equal 1, asked
+  end
+
+  def test_a_lost_refresh_whose_retry_was_not_sent_stays_unknown
+    asked = 0
+    c = client(Server.new(fixture) { |_form| raise((asked += 1) == 1 ? IOError : Rakomi::Transport::NotSent) })
+    assert_equal "auth/refresh_outcome_unknown", refresh_code(c)
+    assert_equal 2, asked
+  end
+
+  # A client of an issuer on a loopback port, with its discovery already read. The block gets each accepted socket.
+  def loopback_client(timeout: nil)
+    listener = TCPServer.new("127.0.0.1", 0)
+    base = "http://127.0.0.1:#{listener.addr[1]}"
+    documents = {
+      "/.well-known/oauth-authorization-server" => {
+        issuer: base, authorization_endpoint: "#{base}/authorize", token_endpoint: "#{base}/token",
+        jwks_uri: "#{base}/jwks", response_types_supported: ["code"]
+      },
+      "/jwks" => { keys: [{ kty: "RSA" }] }
+    }
+    server = Thread.new do
+      documents.size.times do
+        socket = listener.accept
+        body = JSON.generate(documents.fetch(socket.gets.split[1]))
+        nil until socket.gets == "\r\n"
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+        socket.close
+      end
+    end
+    c = Rakomi::Client.new(issuer: base, client_id: "client-1", timeout: timeout)
+    c.discover
+    server.join
+    [c, listener]
+  end
+
+  def test_a_refresh_to_a_closed_port_was_never_sent
+    c, listener = loopback_client
+    listener.close
+    error = assert_raises(Rakomi::OAuthError) { c.refresh_token("rt-1") }
+    assert_equal "oauth/network_error", error.code
+    assert_nil error.cause
+  end
+
+  def test_a_refresh_whose_connection_ends_without_an_answer_is_lost
+    c, listener = loopback_client
+    accepted = 0
+    server = Thread.new do
+      loop do
+        socket = listener.accept
+        accepted += 1
+        socket.readpartial(4096)
+        socket.close
+      end
+    end
+    assert_equal "auth/refresh_outcome_unknown", refresh_code(c)
+    assert_equal 2, accepted
+  ensure
+    server&.kill
+    listener&.close
+  end
+
+  def test_a_failed_name_lookup_or_handshake_sends_nothing
+    transport = Rakomi::Transport.new
+    plain = TCPServer.new("127.0.0.1", 0)
+    server = Thread.new { loop { plain.accept.tap { |socket| socket.write("not TLS\r\n\r\n") }.close } }
+    ["https://name-that-does-not-exist.invalid/token", "https://127.0.0.1:#{plain.addr[1]}/token",
+     "http://app.test/token"].each do |url|
+      error = assert_raises(Rakomi::Transport::NotSent, url) { transport.call("POST", url, {}, "a=b") }
+      assert_nil error.cause
+    end
+  ensure
+    server&.kill
+    plain&.close
+  end
+
+  def test_the_time_running_out_in_the_handshake_sends_nothing
+    silent = TCPServer.new("127.0.0.1", 0) # accepts the connection, never answers the handshake
+    c = Rakomi::Client.new(issuer: ISSUER, client_id: "client-1")
+    url = "https://127.0.0.1:#{silent.addr[1]}/token"
+    error = assert_raises(Rakomi::OAuthError) { elapsed { c.send(:send_post, url, {}, "a=b", 0.3) } }
+    assert_match(/was not sent/, error.message)
+    assert_operator @elapsed, :<, 2
+    # A connection without TLS is ready at once: the request has left, and no answer is a lost one.
+    assert_nil c.send(:send_post, url.sub("https", "http"), {}, "a=b", 0.3)
+  ensure
+    silent&.close
+  end
+
+  def test_an_interrupted_refresh_leaves_the_waiting_threads_with_an_unknown_outcome
+    gate = Queue.new
+    c = client(Server.new(fixture) { |_form| tokens("rt-2") })
+    c.define_singleton_method(:refresh_once) do |_token, _scope|
+      gate.pop
+      raise Interrupt
+    end
+    threads = Array.new(3) { Thread.new { c.refresh_token("rt-1") rescue $! } } # rubocop:disable Style/RescueModifier
+    threads.each { |t| t.report_on_exception = false }
+    sleep 0.05 until threads.count { |t| t.status == "sleep" } == 3
+    gate << :go
+    outcomes = threads.map do |t|
+      t.value.class
+    rescue Interrupt
+      Interrupt
+    end
+    assert_equal [Interrupt] + ([Rakomi::RefreshOutcomeUnknownError] * 2), outcomes.sort_by(&:name)
+  end
+
+  def test_the_retry_deadline_is_not_moved_by_the_system_time
+    c = SteppedClient.new(issuer: ISSUER, client_id: "client-1", http: Server.new(fixture) { |_form| raise IOError })
+    started = [0.0, Time.now.to_f - 100]
+    c.mono = 3.0
+    assert_in_delta 3.0, c.send(:elapsed_since, started)
+    own = SteppedClient.new(issuer: ISSUER, clock: -> { 50 }, http: Object.new)
+    own.mono = 3.0
+    assert_equal 9, own.send(:elapsed_since, [0.0, 41])
   end
 
   def verified(id, **pins)
