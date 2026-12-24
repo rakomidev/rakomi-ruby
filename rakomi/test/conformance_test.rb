@@ -71,6 +71,7 @@ module Conformance
 
     def answer(response)
       @clock.advance(response["delay_seconds"] || 0)
+      raise Rakomi::Transport::NotSent, "not sent" if response["not_sent"]
       raise IOError, "no answer" if response["network_error"]
 
       body = response["body"]

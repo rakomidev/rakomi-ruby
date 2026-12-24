@@ -42,6 +42,11 @@ module Rakomi
       freeze
     end
 
+    # True for a guest (anonymous sign-in), who has no email until the account is claimed.
+    def anonymous?
+      claims["is_anonymous"] == true
+    end
+
     def m2m?
       m2m
     end
@@ -73,21 +78,28 @@ module Rakomi
   # - timeout: seconds one request to the token or revocation endpoint may take in all (name lookup, connect, TLS,
   #   headers and body). Default 10, and at most 6 for a refresh-token grant (a larger value does not lengthen it) so that the one retry of a lost refresh answer
   #   (within 8 s of the first send) still fits the 10 s the server keeps a lost rotation. A request that runs out
-  #   of time is a lost answer: oauth/network_error (a refresh is retried once like any lost answer). To cancel a call, interrupt the calling thread (Timeout.timeout,
-  #   Thread#raise): the request stops and nothing is retried.
+  #   of time once it has begun to leave is a lost answer: oauth/network_error (a refresh is retried once like any lost
+  #   answer). To cancel a call, interrupt the calling thread (Timeout.timeout, Thread#raise): the request stops and
+  #   nothing is retried.
   #   The same value (default 10) bounds each discovery read as a whole (the metadata document and its key set:
   #   discovery/timeout from #discover) and each later read of the key set (jwks/fetch_failed from
-  #   verify_access_token). A read that fails or runs out of time is never kept: the next call reads again.
+  #   verify_access_token). A read that fails or runs out of time answers the calls of the next 5 s, then the issuer
+  #   is asked again.
   # - clock: a callable returning the current time in seconds (default: the system clock).
   # - clock_tolerance: seconds of skew accepted on exp, nbf and iat; default 30, kept within 0..120.
-  # - logger: receives #warn when a token of a dropped token answer could not be revoked (default: Kernel#warn).
+  # - logger: receives #warn when a token of a dropped token answer could not be revoked, and when the key set could not
+  #   be read again and the keys kept are used (default: Kernel#warn).
   class Client
     DEFAULT_SCOPE = "openid profile email"
     DEFAULT_CLOCK_TOLERANCE = 30
     MAX_CLOCK_TOLERANCE = 120
     DISCOVERY_TTL = 300
     JWKS_MAX_AGE = 3600
+    # Age at which a key set that is still usable is read again, and the shortest time between two such reads.
+    JWKS_REFRESH_AGE = 300
     JWKS_REFRESH_INTERVAL = 30
+    # Seconds a failed read answers every call that needs its document, before the issuer is asked again.
+    FAILURE_PAUSE = 5
     MAX_ACCESS_TOKEN_AGE = 3660
     RETRY_DEADLINE = 8
     REFRESH_TIMEOUT = 6
@@ -114,6 +126,61 @@ module Rakomi
     Flight = Struct.new(:done, :value, :error)
     private_constant :Flight
 
+    # A document of the issuer and the last failure to read it, each with its time. Both are replaced whole, under the
+    # mutex of the reader, and read without it.
+    class Kept
+      attr_reader :value
+
+      def keep(document, at)
+        @value = [document, at].freeze
+        @failure = nil
+        document
+      end
+
+      def failed(error, at)
+        @failure = [error, at].freeze
+        error
+      end
+
+      # Raises the failure of a read that ended less than FAILURE_PAUSE ago.
+      def raise_recent_failure(now)
+        error, at = @failure
+        raise error.dup, cause: nil if error && now < at + FAILURE_PAUSE
+      end
+
+      # When the document was last asked for, whether or not it could be read; nil for never.
+      def last_read
+        [@value, @failure].compact.map(&:last).max
+      end
+    end
+    private_constant :Kept
+
+    # A key set of the issuer, the seconds it may be used for and the URL it is from.
+    class KeySet
+      attr_reader :epoch, :max_age, :uri
+
+      def initialize(jwks, max_age, uri)
+        @keys = jwks["keys"]
+        @epoch = Discovery.new(configuration: {}, jwks: jwks).revocation_epoch
+        @max_age = max_age.nil? ? JWKS_MAX_AGE : max_age.clamp(0, JWKS_MAX_AGE)
+        @uri = uri
+        @parsed = {}
+      end
+
+      # [OpenSSL key, alg] of the usable key with this kid, or nil. A kid the set does not have is not remembered: it
+      # is the token's, so remembering it would let tokens fill the memory.
+      def find(kid)
+        return @parsed[kid] if @parsed.key?(kid)
+
+        jwk = @keys.find { |candidate| candidate.is_a?(Hash) && candidate["kid"] == kid }
+        return nil unless jwk
+
+        key = JWT.signing_key(jwk)
+        @parsed[kid] = key && [key, jwk["alg"]].freeze
+      end
+    end
+    private_constant :KeySet
+
     attr_reader :issuer, :client_id, :clock_tolerance
 
     def initialize(issuer:, client_id: nil, client_secret: nil, client_auth_method: nil, http: nil, timeout: nil,
@@ -132,15 +199,16 @@ module Rakomi
       @http = http
       @transport = http || Transport.new
       @clock = clock || -> { Process.clock_gettime(Process::CLOCK_REALTIME) }
+      @own_clock = !clock.nil?
       @clock_tolerance = tolerance(clock_tolerance)
       @logger = logger
       @discovery_mutex = Mutex.new
-      @jwks_mutex = Mutex.new
+      @jwks_mutex = Mutex.new # taken before @discovery_mutex, never after it
       @refresh_mutex = Mutex.new
       @refresh_landed = ConditionVariable.new
       @flights = {}
-      @discovery = nil
-      @jwks = nil
+      @discovery = Kept.new
+      @jwks = Kept.new
     end
 
     def inspect
@@ -149,18 +217,11 @@ module Rakomi
     alias to_s inspect
 
     # The issuer's metadata (RFC 8414, then OpenID Connect discovery) and key set, kept for 300 s. Concurrent calls
-    # that miss share one discovery. The client's timeout bounds the whole read. A read that fails or runs out of
-    # time is not kept. Raises Rakomi::DiscoveryError (discovery/timeout when the time is up).
+    # that miss share one discovery, and its failure when it fails; the issuer is asked again 5 s later at the
+    # earliest. The client's timeout bounds the whole read. Raises Rakomi::DiscoveryError (discovery/timeout when the
+    # time is up).
     def discover
-      @discovery_mutex.synchronize do
-        cached, expires_at = @discovery
-        return cached if cached && expires_at > monotonic
-
-        discovery = run_discovery
-        @discovery = [discovery, monotonic + DISCOVERY_TTL]
-        @jwks_mutex.synchronize { @jwks = jwks_entry(discovery.jwks, discovery.jwks_max_age) }
-        discovery
-      end
+      discovered.first
     end
 
     # A new authorization request: the URL to redirect the browser to, with PKCE S256, a fresh state and nonce. The
@@ -188,7 +249,8 @@ module Rakomi
     # Checks the parameters the authorization server sent to the redirect URI (a Hash, or the query string) and
     # returns the authorization code. The state must equal expected_state (compared in constant time). When the
     # issuer advertises RFC 9207, `iss` must be present and equal the issuer exactly; when it is present it is
-    # always compared. An `error` parameter raises Rakomi::OAuthError with its code.
+    # always compared. An `error` parameter raises Rakomi::OAuthError with its code. A `code`, `state` or `iss`
+    # repeated in a query string is refused (RFC 6749, section 3.1).
     def validate_callback(query, expected_state:)
       params = callback_params(query)
       state = params["state"]
@@ -225,16 +287,15 @@ module Rakomi
       end
       form = { "grant_type" => "authorization_code", "code" => code, "redirect_uri" => redirect_uri,
                "code_verifier" => code_verifier }
-      response = token_request(form)
-      raise network_error if response.nil?
-
-      token_answer(response, nonce: nonce, refresh: false)
+      token_answer(token_request(form) || raise(network_error), nonce: nonce, refresh: false)
     end
 
     # Refreshes tokens. Rakomi rotates the refresh token on every use: store the new refresh token BEFORE you use the
     # new access token. Concurrent calls with the same token share one request. After a lost answer (no response, or
     # a 5xx other than 503 and 521 to 523, within 8 s) the request is sent once more at once; if that does not settle
-    # it, Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again.
+    # it, Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. A request
+    # that was never sent (the issuer's name not found, no connection) is Rakomi::OAuthError oauth/network_error: the
+    # refresh token is still good, try again later.
     def refresh_token(refresh_token, scope: nil)
       require_client_id!
       key = [refresh_token, scope]
@@ -300,8 +361,7 @@ module Rakomi
         raise ConfigurationError.new("without an audience, required_tenant_id is mandatory", code: "config/missing_pin")
       end
 
-      decoded = verified_jws(token, access_token: true)
-      claims = decoded.payload
+      claims, epoch = verified_claims(token, access_token: true)
       # iss and aud first: a token without one is a wrong issuer or audience (conformance verify/missing-iss, missing-aud).
       check_issuer!(claims)
       aud = claims["aud"]
@@ -329,7 +389,7 @@ module Rakomi
         raise token_error("the token names no environment", "auth/environment_mismatch")
       end
 
-      check_revocation_epoch!(claims)
+      check_revocation_epoch!(claims, epoch)
       cnf = claims["cnf"]
       if cnf.is_a?(Hash) && cnf.key?("jkt")
         raise token_error("DPoP-bound tokens are not verified by this method", "token/invalid_dpop_proof")
@@ -398,8 +458,31 @@ module Rakomi
 
     # ── discovery and keys ───────────────────────────────────────────────────────────────────────────────────────
 
+    # The discovery kept, or a new one, and when it was read. One thread asks the issuer; the ones that waited for it
+    # get what it got, its failure included.
+    def discovered
+      kept_discovery || @discovery_mutex.synchronize do
+        found = kept_discovery
+        next found if found
+
+        @discovery.raise_recent_failure(monotonic)
+        begin
+          @discovery.keep(run_discovery, monotonic)
+        rescue DiscoveryError => e
+          @discovery.failed(e, monotonic)
+          raise
+        end
+        @discovery.value
+      end
+    end
+
+    def kept_discovery
+      found = @discovery.value
+      found if found && monotonic < found.last + DISCOVERY_TTL
+    end
+
     # One discovery read (the metadata document and its key set) under one deadline: the client's timeout, else
-    # HTTPClient::DEFAULT_TIMEOUT. A read that fails or runs out of time raises and is never kept.
+    # HTTPClient::DEFAULT_TIMEOUT.
     def run_discovery
       return Rakomi.discover(@issuer, timeout: client_timeout) unless @http
 
@@ -424,57 +507,92 @@ module Rakomi
     end
     private_constant :DiscoveryAdapter
 
-    def jwks_entry(jwks, max_age)
-      age = max_age.nil? ? JWKS_MAX_AGE : max_age.clamp(0, JWKS_MAX_AGE)
-      { keys: jwks["keys"], epoch: Discovery.new(configuration: {}, jwks: jwks).revocation_epoch, parsed: {},
-        fetched_at: monotonic, expires_at: monotonic + age }
-    end
-
-    # The usable key with this kid and its alg: from the key set kept with the discovery, fetched again when it is
-    # older than its max-age, or once per 30 s when the kid is unknown.
+    # The usable key with this kid, its alg and the key set it is from. For an unknown kid the key set is read again,
+    # at most once per 30 s.
     def key_for(kid)
-      discovery = discover
-      @jwks_mutex.synchronize do
-        @jwks = fetch_jwks(discovery) if @jwks.nil? || @jwks[:expires_at] <= monotonic
-        found = find_key(kid)
-        if found.nil? && monotonic - @jwks[:fetched_at] >= JWKS_REFRESH_INTERVAL
-          @jwks = fetch_jwks(discovery)
-          found = find_key(kid)
+      keys = key_set
+      found = keys.find(kid)
+      unless found
+        unless keys_read_lately?
+          @jwks_mutex.synchronize { read_keys(keys.uri) unless keys_read_lately? }
         end
-        raise token_error("no key of the issuer has kid #{kid.inspect[0, 80]}", "jwks/no_matching_key") unless found
+        keys = usable_keys || keys # another thread may have read a newer set meanwhile
+        found = keys.find(kid)
+      end
+      raise token_error("no key of the issuer has kid #{kid.inspect[0, 80]}", "jwks/no_matching_key") unless found
 
-        found
+      [*found, keys]
+    end
+
+    # The key set kept while its max-age has not passed, or nil.
+    def usable_keys
+      keys, read_at = @jwks.value
+      keys if keys && monotonic < read_at + keys.max_age
+    end
+
+    def keys_read_lately?
+      last = @jwks.last_read
+      !last.nil? && monotonic < last + JWKS_REFRESH_INTERVAL
+    end
+
+    def key_set
+      keys = usable_keys
+      return refreshed(keys) if keys
+
+      @jwks_mutex.synchronize do
+        # Another thread may have read them, or failed to, while this one waited.
+        keys = usable_keys
+        next keys if keys
+
+        @jwks.raise_recent_failure(monotonic)
+        discovery, read_at = discovered
+        last = @jwks.last_read
+        if last.nil? || last < read_at
+          keys = KeySet.new(discovery.jwks, discovery.jwks_max_age, discovery.jwks_uri)
+          @jwks.keep(keys, read_at)
+          next keys if monotonic < read_at + keys.max_age
+        end
+        read_keys(discovery.jwks_uri)
       end
     end
 
-    def find_key(kid)
-      @jwks[:parsed].fetch(kid) do
-        jwk = @jwks[:keys].find { |candidate| candidate.is_a?(Hash) && candidate["kid"] == kid }
-        key = jwk && JWT.signing_key(jwk)
-        @jwks[:parsed][kid] = key && [key, jwk["alg"]]
+    # Usable keys older than 5 minutes are read again by one thread at a time; the others, and that one when the read
+    # fails, use the keys kept.
+    def refreshed(keys)
+      _, read_at = @jwks.value
+      return keys if monotonic < read_at + JWKS_REFRESH_AGE || !@jwks_mutex.try_lock
+
+      begin
+        keys_read_lately? ? keys : read_keys(keys.uri)
+      rescue TokenError => e
+        log_warning("rakomi: #{e.message}; the keys kept are used until their max-age has passed")
+        keys
+      ensure
+        @jwks_mutex.unlock
       end
     end
 
-    def fetch_jwks(discovery)
+    # Reads the key set. The caller holds @jwks_mutex.
+    def read_keys(uri)
       deadline = Deadline.new(client_timeout)
       http = @http ? DiscoveryAdapter.new(@http) : HTTPClient.new(deadline: deadline)
-      jwks, max_age = Discoverer.fetch_jwks(http, deadline, discovery.jwks_uri)
-      jwks_entry(jwks, max_age)
+      jwks, max_age = Discoverer.fetch_jwks(http, deadline, uri)
+      @jwks.keep(KeySet.new(jwks, max_age, uri), monotonic)
     rescue DiscoveryError => e
-      raise token_error("the issuer's key set could not be fetched (#{e.code})", "jwks/fetch_failed")
-    end
-
-    def revocation_epoch
-      discover
-      @jwks_mutex.synchronize { @jwks && @jwks[:epoch] }
+      raise @jwks.failed(token_error("the issuer's key set could not be fetched (#{e.code})", "jwks/fetch_failed"),
+                         monotonic), cause: nil
     end
 
     # ── verification ─────────────────────────────────────────────────────────────────────────────────────────────
 
-    def verified_jws(token, access_token:)
+    # The payload of a token whose signature verifies with a key of the issuer, and the revocation epoch of the key set.
+    def verified_claims(token, access_token:)
       decoded = JWT.decode(token)
       alg = decoded.header["alg"]
       raise token_error("alg must be RS256, PS256 or ES256", "token/invalid_algorithm") unless JWT::ALGORITHMS.include?(alg)
+
+      # RFC 7515, section 4.1.11: a critical extension this gem does not know must be refused.
+      raise JWT.malformed("the token has a critical header extension (crit)") if decoded.header.key?("crit")
 
       kid = decoded.header["kid"]
       raise JWT.malformed("the token names no kid") unless kid.is_a?(String) && !kid.empty?
@@ -482,17 +600,17 @@ module Rakomi
         raise token_error("typ must be at+jwt", "token/invalid_type")
       end
 
-      key, key_alg = key_for(kid)
+      key, key_alg, keys = key_for(kid)
       raise token_error("alg differs from the algorithm of the key", "token/invalid_algorithm") unless key_alg == alg
       unless JWT.verify?(key_alg, key, decoded.signing_input, decoded.signature)
         raise token_error("the signature does not verify", "token/invalid_signature")
       end
 
-      decoded
+      [decoded.payload, keys.epoch]
     end
 
     def verify_id_token(id_token, nonce:)
-      claims = verified_jws(id_token, access_token: false).payload
+      claims, = verified_claims(id_token, access_token: false)
       check_issuer!(claims)
       aud = claims["aud"]
       audience_ok = if aud.is_a?(Array)
@@ -554,8 +672,7 @@ module Rakomi
       raise token_error("the token was issued too long ago", "token/expired")
     end
 
-    def check_revocation_epoch!(claims)
-      epoch = revocation_epoch
+    def check_revocation_epoch!(claims, epoch)
       return unless epoch && epoch <= @clock.call && claims["iat"] < epoch
 
       raise token_error("the token was issued before the issuer's revocation epoch", "token/revoked")
@@ -580,7 +697,7 @@ module Rakomi
     end
 
     # POSTs a form with the client's authentication (RFC 6749, section 2.3). Returns the Rakomi::Response, or nil when
-    # no answer arrived.
+    # no answer arrived. Raises Rakomi::OAuthError oauth/network_error when the request was certainly not sent.
     def post_form(url, form, timeout = client_timeout)
       headers = { "content-type" => "application/x-www-form-urlencoded", "accept" => "application/json" }
       form = form.dup
@@ -598,30 +715,52 @@ module Rakomi
     end
 
     # One request under the client's total timeout, in a worker thread (Deadline#run). A failure of the transport
-    # and the time running out are a lost answer (nil); an interrupt of the calling thread is not caught here.
+    # and the time running out are a lost answer (nil), unless the request had not begun to leave; an interrupt of the
+    # calling thread is not caught here.
     def send_post(url, headers, body, timeout)
-      Deadline.new(timeout).run do
-        response = @transport.call("POST", url, headers, body)
-        response.respond_to?(:status) && response.status.is_a?(Integer) ? response : nil
-      rescue StandardError
-        nil
+      attempt = Attempt.new
+      options = @http ? {} : { attempt: attempt }
+      answer = begin
+        Deadline.new(timeout).run do
+          response = @transport.call("POST", url, headers, body, **options)
+          response.respond_to?(:status) && response.status.is_a?(Integer) ? response : nil
+        rescue Transport::NotSent
+          :not_sent
+        rescue StandardError
+          nil
+        end
+      rescue DeadlineExceeded
+        :not_sent if !@http && attempt.give_up
       end
-    rescue DeadlineExceeded
-      nil
+      raise network_error("the request was not sent to the authorization server") if answer == :not_sent
+
+      answer
     end
 
     def refresh_once(refresh_token, scope)
       form = { "grant_type" => "refresh_token", "refresh_token" => refresh_token }
       form["scope"] = scope if scope
-      started = @clock.call
-      first = token_request(form)
+      discover # its failure is not one of the refresh request
+      started = [monotonic, @clock.call]
+      first = token_request(form) # raises when it was not sent: the token is still good
       return token_answer(first, nonce: nil, refresh: true) unless lost?(first)
-      raise outcome_unknown if @clock.call - started > RETRY_DEADLINE
+      raise outcome_unknown if elapsed_since(started) > RETRY_DEADLINE
 
-      second = token_request(form)
-      raise outcome_unknown unless settled?(second)
+      second = begin
+        token_request(form)
+      rescue Error # not sent, but the first one may have rotated the token
+        nil
+      end
+      raise outcome_unknown, cause: nil unless settled?(second)
 
       token_answer(second, nonce: nil, refresh: true)
+    end
+
+    # Seconds since `started` by the monotonic clock, which a change of the system time does not move, or by the clock
+    # passed as `clock:` when that shows more.
+    def elapsed_since(started)
+      elapsed = monotonic - started.first
+      @own_clock ? [elapsed, @clock.call - started.last].max : elapsed
     end
 
     # No answer, or a 5xx after which the server may have rotated the token.
@@ -683,12 +822,13 @@ module Rakomi
       revoke_token(token, token_type_hint: token_type_hint)
     rescue StandardError => e
       reason = e.is_a?(Error) ? e.code : e.class.name
-      message = "rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})"
-      begin
-        @logger ? @logger.warn(message) : warn(message)
-      rescue StandardError
-        nil
-      end
+      log_warning("rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})")
+    end
+
+    def log_warning(message)
+      @logger ? @logger.warn(message) : warn(message)
+    rescue StandardError
+      nil
     end
 
     def endpoint_error(response, endpoint)
@@ -743,8 +883,8 @@ module Rakomi
       nil
     end
 
-    def network_error
-      OAuthError.new("no answer arrived from the authorization server", code: "oauth/network_error")
+    def network_error(message = "no answer arrived from the authorization server")
+      OAuthError.new(message, code: "oauth/network_error")
     end
 
     def outcome_unknown
@@ -769,7 +909,8 @@ module Rakomi
       @refresh_mutex.synchronize { @refresh_landed.wait(@refresh_mutex) until flight.done }
       raise flight.error.dup if flight.error
 
-      flight.value
+      # No value: the thread that sent the request was interrupted, so what became of it is unknown.
+      flight.value || raise(outcome_unknown)
     end
 
     def land(key, flight)
@@ -786,7 +927,15 @@ module Rakomi
       pairs = query.is_a?(String) ? URI.decode_www_form(query.delete_prefix("?")) : query
       raise ConfigurationError, "query must be a Hash or a query string" unless pairs.respond_to?(:each)
 
-      pairs.each_with_object({}) { |(name, value), params| params[name.to_s] = value unless params.key?(name.to_s) }
+      pairs.each_with_object({}) do |(name, value), params|
+        name = name.to_s
+        if params.key?(name)
+          next unless %w[code state iss].include?(name)
+
+          raise OAuthError.new("the callback repeats #{name}", code: "oauth/invalid_request")
+        end
+        params[name] = value
+      end
     end
 
     def random_value

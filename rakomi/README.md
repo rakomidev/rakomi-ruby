@@ -22,8 +22,7 @@ client = Rakomi::Client.new(
 )
 ```
 
-Build one client per issuer and OAuth client and share it: it is safe to use from many threads, and it keeps the
-issuer's discovery document for 5 minutes and its keys for the `max-age` the issuer sends (at most 1 hour).
+Build one client per issuer and OAuth client and share it: it is safe to use from many threads.
 
 | Option | Default | |
 |---|---|---|
@@ -32,9 +31,10 @@ issuer's discovery document for 5 minutes and its keys for the `max-age` the iss
 | `client_secret` | none | A confidential client. Without it the client is public and sends `client_id` in the body. |
 | `client_auth_method` | `"client_secret_basic"` | Or `"client_secret_post"`. Both need a secret. |
 | `http` | built-in | Your own transport, see below. |
+| `timeout` | `10` | Seconds one token or revocation request, one discovery or one later read of the keys may take in all. A refresh request takes at most 6 seconds. |
 | `clock` | system clock | A callable returning the current time in seconds. |
 | `clock_tolerance` | `30` | Seconds of clock skew accepted on `exp`, `nbf` and `iat`, kept within 0 to 120. |
-| `logger` | `Kernel#warn` | Receives `warn` when a token of a dropped answer could not be revoked (see "Dropped answers"). |
+| `logger` | `Kernel#warn` | Receives `warn` when a token of a dropped answer could not be revoked (see "Dropped answers"), and when the keys could not be read again and the ones kept are used. |
 
 A missing or invalid option raises `Rakomi::ConfigurationError` when the client is built, before any request.
 
@@ -66,7 +66,8 @@ fragment or a `*`.
 `validate_callback(query, expected_state:)` takes the callback's parameters (a Hash or the query string) and returns
 the code. It compares `state` in constant time, then `iss`: a Rakomi issuer advertises RFC 9207
 (`authorization_response_iss_parameter_supported`) in its discovery document, so a callback without `iss`, or with
-any other value, is refused (`oauth/issuer_mismatch`); an `iss` that is present is always compared. An `error`
+any other value, is refused (`oauth/issuer_mismatch`); an `iss` that is present is always compared. A `code`,
+`state` or `iss` repeated in the query string is refused (`oauth/invalid_request`; RFC 6749 section 3.1). An `error`
 parameter raises `Rakomi::OAuthError` with the code `oauth/<error>`, for example `oauth/access_denied`.
 
 `exchange_code` verifies the ID token of the answer: its signature with the issuer's keys, `iss`, `aud` (your
@@ -91,6 +92,8 @@ token**; the old one is spent. An answer without a new refresh token is an error
   again.
 - A 503, 521 to 523, 429 or 408 raises `oauth/temporarily_unavailable` with `retry_after_seconds` (from
   `Retry-After`, at most 120). The token was not used; try again later.
+- `oauth/network_error` means the request was never sent (the issuer's name was not found, or no connection could be
+  made): the refresh token is still good. Keep the session and try again later.
 - `invalid_grant` means the refresh token is no longer valid: sign the user in again.
 
 ## Revoke and sign out
@@ -124,6 +127,7 @@ token = client.verify_access_token(bearer_token, audience: "https://api.example.
 token.user_id    # `sub` of a user token; nil for a machine-to-machine token
 token.client_id  # the client the token was issued to
 token.m2m?       # true for a machine-to-machine token
+token.anonymous? # true for a guest
 token.claims["tenant_id"]
 ```
 
@@ -139,10 +143,22 @@ name its client; its `sub` is the client, so `user_id` is nil.
 
 Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The key is chosen by `kid` from the
 issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
-a header naming another one is refused. It checks `typ` (`at+jwt`), `iss` exactly, `aud`, `exp`, `nbf`, `iat` (at
+a header naming another one is refused, and so is a header with `crit`. An RSA key needs at least 2048 bits and an odd
+exponent of at least 65537. It checks `typ` (`at+jwt`), `iss` exactly, `aud`, `exp`, `nbf`, `iat` (at
 most 3660 seconds old), the required claims (`sub`, `tenant_id`, `iss`, `aud`, `exp`, `iat`, `jti`, plus `sid`
 and `email`, a non-empty string, for a user token; a guest token, `is_anonymous` true, has no `email`), `rkm_env`, and the issuer's `revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are
 refused by this method. Failures raise `Rakomi::TokenError`.
+
+## Caching, and an issuer that does not answer
+
+- The discovery document is kept for 5 minutes. Sign-in, refresh, revocation and logout need it: when it is older and
+  cannot be read again, they fail.
+- The key set is read again every 5 minutes, by one thread while the others use the keys kept, and at most once per
+  30 seconds for an unknown `kid`. While the issuer does not answer, `verify_access_token` goes on with the keys kept
+  until their `max-age` has passed (at most 1 hour); then it fails. In that time a new `revocation_epoch` cannot
+  arrive, so tokens it revokes are still accepted until then.
+- When a document that is needed cannot be read, every thread that waited for it gets that one failure, and so does
+  every call in the next 5 seconds; then the issuer is asked again.
 
 ## Errors
 
@@ -165,7 +181,9 @@ When the server answered, the error also has `status`, `error`, `error_descripti
 `Rakomi::Client.new(..., http: transport)` replaces the built-in `net/http` transport. `transport.call(method, url,
 headers, body)` gets `"GET"` or `"POST"`, a URL string, a Hash of headers and a String body (or `nil`), and returns a
 `Rakomi::Response` (`status`, `headers` with lower-case names, `body`), or raises any `StandardError` when no answer
-arrives. It must verify TLS certificates and must not follow redirects: a followed redirect would send the code, the
+arrives. When the request was certainly not sent, it raises `Rakomi::Transport::NotSent`: a refresh is then
+`oauth/network_error` and its token is still good; any other error of a refresh counts as a lost answer. It must verify
+TLS certificates and must not follow redirects: a followed redirect would send the code, the
 verifier or a token to another host. The built-in transport allows 5 seconds to connect and 10 seconds for each
 read or write, reads at most 1 MiB, and accepts `https` only (plain `http` only on `localhost`, `127.0.0.1`,
 `[::1]`).
@@ -173,11 +191,11 @@ read or write, reads at most 1 MiB, and accepts `https` only (plain `http` only 
 `Rakomi::Client.new(..., timeout: seconds)` bounds each request to the token or revocation endpoint in all (name
 lookup, connect, TLS, headers and body), also for your own transport. Without it a request may take 10 seconds, and
 a refresh-token grant 6, so that the one retry of a lost refresh answer (within 8 seconds) still fits the 10 seconds
-the server keeps a rotation. A request that runs out of time is a lost answer (`oauth/network_error`). To cancel a
+the server keeps a rotation. A request that runs out of time
+once it has begun to leave is a lost answer (`oauth/network_error`; a refresh is then retried once). To cancel a
 call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing is retried. The same `timeout`
 (default 10 seconds) bounds the client's discovery: each read of the metadata document and its key set as a
-whole (`discovery/timeout`), and each later read of the key set (`jwks/fetch_failed`). A read that fails or runs
-out of time is never kept; the next call reads again.
+whole (`discovery/timeout`), and each later read of the key set (`jwks/fetch_failed`).
 
 ## Discovery
 

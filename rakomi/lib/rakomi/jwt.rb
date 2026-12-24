@@ -9,6 +9,7 @@ module Rakomi
   module JWT
     ALGORITHMS = %w[RS256 PS256 ES256].freeze
     MIN_RSA_BITS = 2048
+    MIN_RSA_EXPONENT = 65_537 # NIST SP 800-56B Rev. 2, section 6.2
     B64URL = /\A[A-Za-z0-9_-]*\z/
 
     # A decoded compact JWS: its header and payload as Hashes, the signing input and the raw signature.
@@ -55,7 +56,8 @@ module Rakomi
     end
 
     # A JWK this SDK verifies with: a kid, `use` absent or "sig", an allowed `alg`, and the key type of that alg
-    # (RSA of at least 2048 bits for RS256 and PS256, EC P-256 for ES256). Returns the OpenSSL key, or nil.
+    # (RSA of at least 2048 bits with an odd exponent of at least 65537 for RS256 and PS256, EC P-256 for ES256).
+    # Returns the OpenSSL key, or nil.
     def signing_key(jwk)
       return nil unless jwk.is_a?(Hash) && jwk["kid"].is_a?(String) && !jwk["kid"].empty?
       return nil unless jwk["use"].nil? || jwk["use"] == "sig"
@@ -71,7 +73,7 @@ module Rakomi
 
       n = OpenSSL::BN.new(b64(jwk["n"]), 2)
       e = OpenSSL::BN.new(b64(jwk["e"]), 2)
-      return nil if n.num_bits < MIN_RSA_BITS
+      return nil if n.num_bits < MIN_RSA_BITS || e < MIN_RSA_EXPONENT || !e.odd?
 
       public_key = OpenSSL::ASN1::Sequence([OpenSSL::ASN1::Integer(n), OpenSSL::ASN1::Integer(e)])
       spki = OpenSSL::ASN1::Sequence([

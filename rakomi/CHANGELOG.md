@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A refresh request that was never sent (the issuer's name not found, connection refused or timed out, TLS handshake failed) raises `Rakomi::OAuthError` `oauth/network_error` and its refresh token is still good: keep the session and try again later. Before, it raised `Rakomi::RefreshOutcomeUnknownError`, which tells the app to end the session. A transport of your own says so by raising the new `Rakomi::Transport::NotSent`; any other error still counts as a lost answer.
+- While the issuer does not answer, `verify_access_token` goes on with the keys kept until their `max-age` has passed (at most 1 hour), and logs a warning; before, it failed once the discovery document was 5 minutes old. The keys are read again every 5 minutes, by one thread while the others use the keys kept.
+- Threads that waited for a discovery or key set read that failed share its failure instead of each trying in turn, and the issuer is asked again 5 seconds later at the earliest. A failed read for an unknown `kid` counts as the one read of 30 seconds.
+- Breaking: a `code`, `state` or `iss` repeated in a callback query string is refused (`oauth/invalid_request`; RFC 6749 section 3.1). Before, the first value was taken.
+- Breaking: a token whose header has `crit` is refused (`token/malformed`; RFC 7515 section 4.1.11), and an RSA key whose exponent is even or below 65537 is not used.
+- `Rakomi::VerifiedAccessToken#anonymous?`: true for a guest.
+- A thread waiting for a refresh that another thread sends raises `Rakomi::RefreshOutcomeUnknownError` when that thread is interrupted; before, it got `nil`.
+- The 8 seconds within which a lost refresh is retried are measured with the monotonic clock, so a change of the system time does not move them.
 - `Rakomi::Client.new(timeout:)` also bounds the client's discovery: each read of the metadata document and its key set under one deadline (`discovery/timeout`), and each later read of the key set (`jwks/fetch_failed` from `verify_access_token`). Default 10 s, as before; until now these reads always had 10 s whatever the option. A read that fails or runs out of time is never kept.
 - Breaking: `verify_access_token` returns a frozen `Rakomi::VerifiedAccessToken` (`claims`, `client_id`, `user_id`, `m2m?`) instead of the claims Hash. Read the payload from `claims`. `user_id` is `sub` for a user token and nil for a machine-to-machine token (`m2m` true), whose `sub` names the client.
 - The client of an access token is its `client_id` claim (RFC 9068 section 2.2), else `azp` (OpenID Connect Core section 2). Two different ones are refused with the new code `token/client_id_conflict`, before any pin is read.

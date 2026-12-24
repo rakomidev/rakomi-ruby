@@ -209,6 +209,14 @@ class StrategyTest < Minitest::Test
     assert_equal "oauth_issuer_mismatch", failure
   end
 
+  def test_a_callback_that_repeats_a_parameter_fails
+    query = URI.decode_www_form(sign_in.query).to_h
+    pairs = [["code", "code-#{query["nonce"]}"], ["state", query["state"]], ["iss", FakeIssuer::ISSUER], ["code", "other"]]
+    get "/auth/rakomi/callback?#{URI.encode_www_form(pairs)}"
+    assert_equal "oauth_invalid_request", failure
+    assert_empty(@issuer.requests.select { |r| r[:url].end_with?("/oauth/token") })
+  end
+
   def test_a_callback_is_used_once
     location = sign_in
     callback_with(location)

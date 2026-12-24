@@ -147,7 +147,9 @@ module OmniAuth
 
         with_rakomi_errors do
           client = rakomi_client
-          code = client.validate_callback(request.params, expected_state: stored["state"])
+          # The query string, not the parsed parameters: only there a repeated parameter shows.
+          query = request.get? ? request.query_string : request.params
+          code = client.validate_callback(query, expected_state: stored["state"])
           @token_set = client.exchange_code(code, code_verifier: stored["code_verifier"],
                                                   redirect_uri: stored["redirect_uri"], nonce: stored["nonce"])
           unless @token_set.id_token_claims
