@@ -148,6 +148,12 @@ module Rakomi
         raise error.dup, cause: nil if error && now < at + FAILURE_PAUSE
       end
 
+      # Raises the failure of the last read, however long ago; returns when it did not fail.
+      def raise_last_failure
+        error, = @failure
+        raise error.dup, cause: nil if error
+      end
+
       # When the document was last asked for, whether or not it could be read; nil for never.
       def last_read
         [@value, @failure].compact.map(&:last).max
@@ -295,7 +301,7 @@ module Rakomi
     # a 5xx other than 503 and 521 to 523, within 8 s) the request is sent once more at once; if that does not settle
     # it, Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. A request
     # that was never sent (the issuer's name not found, no connection) is Rakomi::OAuthError oauth/network_error: the
-    # refresh token is still good, try again later.
+    # refresh token is still good, try again later. So it is after a Rakomi::DiscoveryError: nothing was sent.
     def refresh_token(refresh_token, scope: nil)
       require_client_id!
       key = [refresh_token, scope]
@@ -508,7 +514,8 @@ module Rakomi
     private_constant :DiscoveryAdapter
 
     # The usable key with this kid, its alg and the key set it is from. For an unknown kid the key set is read again,
-    # at most once per 30 s.
+    # at most once per 30 s; while the last read is a failed one, the kid may be a new key's, and that failure is
+    # raised.
     def key_for(kid)
       keys = key_set
       found = keys.find(kid)
@@ -519,7 +526,10 @@ module Rakomi
         keys = usable_keys || keys # another thread may have read a newer set meanwhile
         found = keys.find(kid)
       end
-      raise token_error("no key of the issuer has kid #{kid.inspect[0, 80]}", "jwks/no_matching_key") unless found
+      unless found
+        @jwks.raise_last_failure
+        raise token_error("no key of the issuer has kid #{kid.inspect[0, 80]}", "jwks/no_matching_key")
+      end
 
       [*found, keys]
     end
@@ -791,7 +801,7 @@ module Rakomi
         reason = unusable_reason(body, refresh)
         raise OAuthError.new("the token answer #{reason}", code: "oauth/invalid_token_response") if reason
 
-        claims = body["id_token"] && verify_id_token(body["id_token"], nonce: refresh ? nil : nonce)
+        claims = body["id_token"] && verify_new_id_token(body["id_token"], nonce: refresh ? nil : nonce)
       rescue Error
         revoke_dropped(successor, "refresh_token") if successor
         access_token = body["access_token"]
@@ -801,6 +811,14 @@ module Rakomi
       TokenSet.new(access_token: body["access_token"], token_type: body["token_type"], expires_in: body["expires_in"],
                    refresh_token: successor, id_token: body["id_token"], scope: body["scope"],
                    id_token_claims: claims)
+    end
+
+    # Verifies the ID token of a token answer. A DiscoveryError would say that nothing was sent, so keys that cannot be
+    # read are a TokenError here.
+    def verify_new_id_token(id_token, nonce:)
+      verify_id_token(id_token, nonce: nonce)
+    rescue DiscoveryError => e
+      raise token_error("the issuer's key set could not be fetched (#{e.code})", "jwks/fetch_failed"), cause: nil
     end
 
     def unusable_reason(body, refresh)
@@ -924,7 +942,7 @@ module Rakomi
     # ── helpers ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     def callback_params(query)
-      pairs = query.is_a?(String) ? URI.decode_www_form(query.delete_prefix("?")) : query
+      pairs = query.is_a?(String) ? decode_query(query.delete_prefix("?")) : query
       raise ConfigurationError, "query must be a Hash or a query string" unless pairs.respond_to?(:each)
 
       pairs.each_with_object({}) do |(name, value), params|
@@ -944,6 +962,12 @@ module Rakomi
 
     def challenge(code_verifier)
       JWT.b64_encode(Digest::SHA256.digest(code_verifier))
+    end
+
+    def decode_query(query)
+      URI.decode_www_form(query)
+    rescue ArgumentError # not ASCII only
+      raise OAuthError.new("the callback's query string is malformed", code: "oauth/invalid_request"), cause: nil
     end
 
     # The URL with its own query kept and `params` appended.

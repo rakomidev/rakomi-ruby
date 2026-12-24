@@ -93,7 +93,10 @@ token**; the old one is spent. An answer without a new refresh token is an error
 - A 503, 521 to 523, 429 or 408 raises `oauth/temporarily_unavailable` with `retry_after_seconds` (from
   `Retry-After`, at most 120). The token was not used; try again later.
 - `oauth/network_error` means the request was never sent (the issuer's name was not found, or no connection could be
-  made): the refresh token is still good. Keep the session and try again later.
+  made): the refresh token is still good. Keep the session and try again later. The same holds for a
+  `Rakomi::DiscoveryError`: the token endpoint was not known, so nothing was sent.
+- `oauth/invalid_token_response` or a `Rakomi::TokenError` means the answer could not be used: the old refresh token is
+  spent and the new one was given up. Sign the user in again.
 - `invalid_grant` means the refresh token is no longer valid: sign the user in again.
 
 ## Revoke and sign out
@@ -154,7 +157,8 @@ refused by this method. Failures raise `Rakomi::TokenError`.
 - The discovery document is kept for 5 minutes. Sign-in, refresh, revocation and logout need it: when it is older and
   cannot be read again, they fail.
 - The key set is read again every 5 minutes, by one thread while the others use the keys kept, and at most once per
-  30 seconds for an unknown `kid`. While the issuer does not answer, `verify_access_token` goes on with the keys kept
+  30 seconds for an unknown `kid` (`jwks/no_matching_key`, or `jwks/fetch_failed` while the last read is a failed
+  one). While the issuer does not answer, `verify_access_token` goes on with the keys kept
   until their `max-age` has passed (at most 1 hour); then it fails. In that time a new `revocation_epoch` cannot
   arrive, so tokens it revokes are still accepted until then.
 - When a document that is needed cannot be read, every thread that waited for it gets that one failure, and so does

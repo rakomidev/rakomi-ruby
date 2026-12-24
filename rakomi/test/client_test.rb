@@ -233,8 +233,8 @@ class ClientTest < Minitest::Test
     end
   end
 
-  def stepped(server, now)
-    c = SteppedClient.new(issuer: ISSUER, http: server, clock: -> { now })
+  def stepped(server, now, **options)
+    c = SteppedClient.new(issuer: ISSUER, http: server, clock: -> { now }, **options)
     c.mono = 0.0
     c
   end
@@ -440,9 +440,47 @@ class ClientTest < Minitest::Test
     assert_equal ["jwks/no_matching_key"] * 2, codes.call
     server.silent = [JWKS_URL]
     c.mono = 31.0
-    assert_equal ["jwks/fetch_failed", "jwks/no_matching_key"], codes.call
+    # The unknown kid may be a new key's: that is not the token's fault until the key set could be read again.
+    assert_equal ["jwks/fetch_failed"] * 2, codes.call
+    c.mono = 60.0
+    assert_equal ["jwks/fetch_failed"] * 2, codes.call
     assert_equal 2, server.counts[JWKS_URL]
     assert_equal "user-1", verify_user(c).user_id
+    server.silent = []
+    c.mono = 62.0
+    assert_equal ["jwks/no_matching_key"] * 2, codes.call
+    assert_equal 3, server.counts[JWKS_URL]
+  end
+
+  def test_a_discovery_error_of_a_refresh_means_that_nothing_was_sent
+    v = vector("verify/user-token-shape")
+    asked = 0
+    c = nil
+    server = SilentServer.new(fixture) do |_form|
+      asked += 1
+      # The discovery and the keys kept expire, and the issuer goes silent, while the answer is on its way.
+      c.mono = 4000.0
+      server.silent = [METADATA_URL]
+      Rakomi::Response.new(200, {}, JSON.generate(access_token: "at", token_type: "Bearer", refresh_token: "rt-2",
+                                                  id_token: v["input"]["token"]))
+    end
+    c = stepped(server, v["now"], client_id: "client-1")
+    c.discover
+    assert_equal "jwks/fetch_failed", refresh_code(c)
+    assert_equal 1, asked
+    c.mono = 4006.0
+    assert_equal "discovery/failed", refresh_code(c)
+    assert_equal 1, asked
+  end
+
+  def test_a_callback_query_that_is_not_ascii_is_an_invalid_request
+    c = client(Server.new(fixture) { |_form| raise IOError })
+    ["code=\u00e9&state=s", "code=c&state=s&x=\u00e9"].each do |query|
+      error = assert_raises(Rakomi::OAuthError, query) { c.validate_callback(query, expected_state: "s") }
+      assert_equal "oauth/invalid_request", error.code
+      assert_nil error.cause
+      refute_includes error.message, "decode"
+    end
   end
 
   # Signs with the vectors' own test key.
