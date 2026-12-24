@@ -1,0 +1,88 @@
+{
+  "upstream": {
+    "repository": "https://github.com/C2SP/wycheproof",
+    "directory": "testvectors_v1",
+    "commit": "cb2308fa39a7451e03405ef4796d62dc9924d82d"
+  },
+  "files": {
+    "aes_gcm_test.json": {
+      "sha256": "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7",
+      "bytes": 213177,
+      "upstreamPath": "testvectors_v1/aes_gcm_test.json",
+      "family": "aes-gcm",
+      "committed": false
+    },
+    "ecdh_secp256r1_webcrypto_test.json": {
+      "sha256": "578ddbae7cba6ba89583ed539b15cb601fcbd78c9614480895b577199bc8c985",
+      "bytes": 307612,
+      "upstreamPath": "testvectors_v1/ecdh_secp256r1_webcrypto_test.json",
+      "family": "ecdh-p256"
+    },
+    "ecdsa_secp256r1_sha256_p1363_test.json": {
+      "sha256": "c60de693930e386c3a5472d08081623ef8504decc54b38ac01ec6b2a2575c986",
+      "bytes": 242550,
+      "upstreamPath": "testvectors_v1/ecdsa_secp256r1_sha256_p1363_test.json",
+      "family": "ecdsa-p256"
+    },
+    "ecdsa_secp384r1_sha384_p1363_test.json": {
+      "sha256": "e27344bf6daae75fa19663620883809f91c79fc4b4420eff9eae8036b34476be",
+      "bytes": 283550,
+      "upstreamPath": "testvectors_v1/ecdsa_secp384r1_sha384_p1363_test.json",
+      "family": "ecdsa-p384"
+    },
+    "ed25519_test.json": {
+      "sha256": "ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3",
+      "bytes": 172628,
+      "upstreamPath": "testvectors_v1/ed25519_test.json",
+      "family": "eddsa"
+    },
+    "json_web_key_test.json": {
+      "sha256": "be983255bce26406f97020ec5458b33930a90d5f868e604fcd569c300aba2862",
+      "bytes": 33730,
+      "upstreamPath": "testvectors_v1/json_web_key_test.json",
+      "family": "jwk"
+    },
+    "json_web_signature_test.json": {
+      "sha256": "8e687a06fe8359f4ec51480f1a9f73c8faebd6f4c01b818b843b44eee54fd5d9",
+      "bytes": 252527,
+      "upstreamPath": "testvectors_v1/json_web_signature_test.json",
+      "family": "jws"
+    },
+    "rsa_pss_2048_sha256_mgf1_32_test.json": {
+      "sha256": "7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c",
+      "bytes": 85280,
+      "upstreamPath": "testvectors_v1/rsa_pss_2048_sha256_mgf1_32_test.json",
+      "family": "rsa-pss"
+    },
+    "rsa_pss_3072_sha256_mgf1_32_test.json": {
+      "sha256": "cca48433e6d1accb57f65b3396c4f4dd93c776467101c3f0948e74c283fd4749",
+      "bytes": 113786,
+      "upstreamPath": "testvectors_v1/rsa_pss_3072_sha256_mgf1_32_test.json",
+      "family": "rsa-pss"
+    },
+    "rsa_pss_4096_sha256_mgf1_32_test.json": {
+      "sha256": "e627cbf5139a01e0a446c4fe15911f6268224fdd3ef4a1eb714b3942b5686410",
+      "bytes": 142295,
+      "upstreamPath": "testvectors_v1/rsa_pss_4096_sha256_mgf1_32_test.json",
+      "family": "rsa-pss"
+    },
+    "rsa_signature_2048_sha256_test.json": {
+      "sha256": "94a917b01ff50fb874cfc05bf29b4af44868d944a6558201cf18380da93fb393",
+      "bytes": 211075,
+      "upstreamPath": "testvectors_v1/rsa_signature_2048_sha256_test.json",
+      "family": "rsa-pkcs1"
+    },
+    "rsa_signature_3072_sha256_test.json": {
+      "sha256": "0f5f18cabfaad3e2792e82f7e9882f8999049b456714de924b8a5e202f61ca43",
+      "bytes": 275722,
+      "upstreamPath": "testvectors_v1/rsa_signature_3072_sha256_test.json",
+      "family": "rsa-pkcs1"
+    },
+    "rsa_signature_4096_sha256_test.json": {
+      "sha256": "957aca128e30bd02c8982f8ca482d6521d16683f4bbc3f193cdfd4c8f04bc667",
+      "bytes": 336643,
+      "upstreamPath": "testvectors_v1/rsa_signature_4096_sha256_test.json",
+      "family": "rsa-pkcs1"
+    }
+  }
+}
