@@ -205,7 +205,6 @@ module Rakomi
       @http = http
       @transport = http || Transport.new
       @clock = clock || -> { Process.clock_gettime(Process::CLOCK_REALTIME) }
-      @own_clock = !clock.nil?
       @clock_tolerance = tolerance(clock_tolerance)
       @logger = logger
       @discovery_mutex = Mutex.new
@@ -766,11 +765,10 @@ module Rakomi
       token_answer(second, nonce: nil, refresh: true)
     end
 
-    # Seconds since `started` by the monotonic clock, which a change of the system time does not move, or by the clock
-    # passed as `clock:` when that shows more.
+    # Seconds since `started`: the larger of the monotonic clock's and `clock:`'s answer. The first can stop while the
+    # machine sleeps, the second can be set back; either alone could allow a retry the server treats as reuse.
     def elapsed_since(started)
-      elapsed = monotonic - started.first
-      @own_clock ? [elapsed, @clock.call - started.last].max : elapsed
+      [monotonic - started.first, @clock.call - started.last].max
     end
 
     # No answer, or a 5xx after which the server may have rotated the token.
