@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "json"
 require "socket"
+require "timeout"
 require "rakomi"
 
 # Behaviour of Rakomi::Client that the shared conformance vectors cannot express: threads, caches, randomness, the
@@ -111,7 +112,7 @@ class ClientTest < Minitest::Test
     clients.each(&:discover)
     threads = clients.map { |c| Thread.new { c.refresh_token("rt-1") } }
     # Both requests are in flight before either is answered.
-    assert_equal %w[client-a client-b], Array.new(2) { arrived.pop(timeout: 5) }.sort_by(&:to_s)
+    assert_equal %w[client-a client-b], Timeout.timeout(5) { Array.new(2) { arrived.pop } }.sort_by(&:to_s)
     2.times { release << :go }
     assert_equal %w[for-client-a for-client-b], threads.map { |t| t.value.refresh_token }
   end
