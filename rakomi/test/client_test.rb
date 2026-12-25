@@ -662,11 +662,11 @@ class ClientTest < Minitest::Test
     assert_equal [Interrupt] + ([Rakomi::RefreshOutcomeUnknownError] * 2), outcomes.sort_by(&:name)
   end
 
-  def test_the_retry_deadline_is_not_moved_by_the_system_time
+  def test_the_retry_deadline_counts_the_larger_of_the_two_clocks
     c = SteppedClient.new(issuer: ISSUER, client_id: "client-1", http: Server.new(fixture) { |_form| raise IOError })
-    started = [0.0, Time.now.to_f - 100]
     c.mono = 3.0
-    assert_in_delta 3.0, c.send(:elapsed_since, started)
+    assert_operator c.send(:elapsed_since, [0.0, Time.now.to_f - 100]), :>=, 100 # the monotonic clock stood still
+    assert_equal 3.0, c.send(:elapsed_since, [0.0, Time.now.to_f + 60]) # the system time was set back
     own = SteppedClient.new(issuer: ISSUER, clock: -> { 50 }, http: Object.new)
     own.mono = 3.0
     assert_equal 9, own.send(:elapsed_since, [0.0, 41])
