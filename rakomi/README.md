@@ -42,19 +42,22 @@ A missing or invalid option raises `Rakomi::ConfigurationError` when the client 
 
 ```ruby
 # 1. Sign-in request: redirect the browser, keep the three values on the server side.
-request = client.build_authorization_request(redirect_uri: "https://app.example.com/callback")
-session[:rakomi] = { state: request.state, nonce: request.nonce, code_verifier: request.code_verifier }
-redirect_to request.url, allow_other_host: true
+auth = client.build_authorization_request(redirect_uri: "https://app.example.com/callback")
+session[:rakomi] = { "state" => auth.state, "nonce" => auth.nonce, "code_verifier" => auth.code_verifier }
+redirect_to auth.url, allow_other_host: true
 
 # 2. Callback: check it, then exchange the code.
-stored = session.delete(:rakomi)
-code = client.validate_callback(request.query_parameters, expected_state: stored[:state])
-tokens = client.exchange_code(code, code_verifier: stored[:code_verifier],
-                                    redirect_uri: "https://app.example.com/callback", nonce: stored[:nonce])
+stored = session.delete(:rakomi) || {}
+code = client.validate_callback(request.query_parameters, expected_state: stored["state"])
+tokens = client.exchange_code(code, code_verifier: stored["code_verifier"],
+                                    redirect_uri: "https://app.example.com/callback", nonce: stored["nonce"])
 tokens.id_token_claims["sub"] # the user
 tokens.access_token
 tokens.refresh_token
 ```
+
+Use string keys inside the session value: a Rails cookie session is stored as JSON, which turns nested symbol keys
+into strings.
 
 `build_authorization_request(redirect_uri:, scope: "openid profile email", extra: {})` returns `url`, `state`,
 `nonce` and `code_verifier`. The verifier, state and nonce are 32 random bytes each from `SecureRandom`; the

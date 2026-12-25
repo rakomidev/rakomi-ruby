@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- README: the sign-in example works with a Rails cookie session (string keys inside the session value) and no longer names a local variable `request`, which hid the controller's own.
 - A refresh request that was never sent (the issuer's name not found, connection refused or timed out, TLS handshake failed) raises `Rakomi::OAuthError` `oauth/network_error` and its refresh token is still good: keep the session and try again later. Before, it raised `Rakomi::RefreshOutcomeUnknownError`, which tells the app to end the session. A transport of your own says so by raising the new `Rakomi::Transport::NotSent`; any other error still counts as a lost answer.
 - While the issuer does not answer, `verify_access_token` goes on with the keys kept until their `max-age` has passed (at most 1 hour), and logs a warning; before, it failed once the discovery document was 5 minutes old. The keys are read again every 5 minutes, by one thread while the others use the keys kept.
 - Threads that waited for a discovery or key set read that failed share its failure instead of each trying in turn, and the issuer is asked again 5 seconds later at the earliest. A failed read for an unknown `kid` counts as the one read of 30 seconds, and an unknown `kid` is `jwks/fetch_failed` until the key set could be read again; before, the calls after that read got `jwks/no_matching_key`, as if the token were at fault.
