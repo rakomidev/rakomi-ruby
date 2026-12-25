@@ -1,6 +1,6 @@
 {
   "version": "1",
-  "generated_from": "f11f02e708b3c76fb1682799c9a1508394f65a29",
+  "generated_from": "816e370c69a05dbdb5b1622cbd95295d0a5e4013",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -194,6 +194,7 @@
     "verify/revoked-by-epoch.json",
     "verify/rs256-header-on-ec-key.json",
     "verify/rs256-mode-a.json",
+    "verify/rsa-signature-not-below-modulus.json",
     "verify/tampered-payload.json",
     "verify/tenant-pin-mode-a-mismatch.json",
     "verify/too-old.json",
