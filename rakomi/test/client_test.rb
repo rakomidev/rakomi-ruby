@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "json"
 require "socket"
+require "timeout"
 require "rakomi"
 
 # Behaviour of Rakomi::Client that the shared conformance vectors cannot express: threads, caches, randomness, the
@@ -82,6 +83,38 @@ class ClientTest < Minitest::Test
     results = threads.map(&:value)
     assert_equal 1, server.counts[TOKEN_URL]
     assert_equal ["rt-2"], results.map(&:refresh_token).uniq
+  end
+
+  def test_concurrent_refreshes_of_one_token_with_different_scopes_send_one_request
+    gate = Queue.new
+    server = Server.new(fixture) do |_form|
+      gate.pop
+      tokens("rt-2")
+    end
+    c = client(server)
+    c.discover
+    threads = [nil, "openid", "openid email"].map { |scope| Thread.new { c.refresh_token("rt-1", scope: scope) } }
+    sleep 0.05 until server.counts[TOKEN_URL].positive? && threads.count { |t| t.status == "sleep" } == 3
+    3.times { gate << :go }
+    assert_equal ["rt-2"], threads.map { |t| t.value.refresh_token }.uniq
+    assert_equal 1, server.counts[TOKEN_URL]
+  end
+
+  def test_two_clients_never_share_the_refresh_of_one_token
+    arrived = Queue.new
+    release = Queue.new
+    server = Server.new(fixture) do |form|
+      arrived << form["client_id"]
+      release.pop
+      tokens("for-#{form["client_id"]}")
+    end
+    clients = %w[client-a client-b].map { |id| Rakomi::Client.new(issuer: ISSUER, client_id: id, http: server) }
+    clients.each(&:discover)
+    threads = clients.map { |c| Thread.new { c.refresh_token("rt-1") } }
+    # Both requests are in flight before either is answered.
+    assert_equal %w[client-a client-b], Timeout.timeout(5) { Array.new(2) { arrived.pop } }.sort_by(&:to_s)
+    2.times { release << :go }
+    assert_equal %w[for-client-a for-client-b], threads.map { |t| t.value.refresh_token }
   end
 
   def test_concurrent_refreshes_share_the_error_too

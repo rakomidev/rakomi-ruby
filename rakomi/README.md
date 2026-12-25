@@ -87,7 +87,7 @@ use(tokens.access_token)   # then
 Rakomi rotates the refresh token on every use. **Store the new refresh token before you use the new access
 token**; the old one is spent. An answer without a new refresh token is an error (`oauth/invalid_token_response`).
 
-- Concurrent `refresh_token` calls with the same token on one client send one request and all get its result.
+- Concurrent `refresh_token` calls with the same token on one client send one request and all get its result, also when their scopes differ: the first one's scope is asked for.
 - When the answer is lost (no response, or a 5xx other than 503 and 521 to 523, arriving within 8 seconds), the
   request is sent once more at once; the server hands a rotation whose answer was lost to an identical retry. If
   that retry does not settle it, the call raises `Rakomi::RefreshOutcomeUnknownError`
