@@ -296,15 +296,15 @@ module Rakomi
     end
 
     # Refreshes tokens. Rakomi rotates the refresh token on every use: store the new refresh token BEFORE you use the
-    # new access token. Concurrent calls with the same token share one request. After a lost answer (no response, or
-    # a 5xx other than 503 and 521 to 523, within 8 s) the request is sent once more at once; if that does not settle
-    # it, Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. A request
-    # that was never sent (the issuer's name not found, no connection) is Rakomi::OAuthError oauth/network_error: the
+    # new access token. Concurrent calls of one client with the same token share one request, also when their scopes
+    # differ: the first one's scope is asked for. After a lost answer (no response, or a 5xx other than 503 and 521 to
+    # 523, within 8 s) the request is sent once more at once; if that does not settle it,
+    # Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. A request that
+    # was never sent (the issuer's name not found, no connection) is Rakomi::OAuthError oauth/network_error: the
     # refresh token is still good, try again later. So it is after a Rakomi::DiscoveryError: nothing was sent.
     def refresh_token(refresh_token, scope: nil)
       require_client_id!
-      key = [refresh_token, scope]
-      flight, leader = join_flight(key)
+      flight, leader = join_flight(refresh_token)
       return wait_for(flight) unless leader
 
       begin
@@ -313,7 +313,7 @@ module Rakomi
         flight.error = e
         raise
       ensure
-        land(key, flight)
+        land(refresh_token, flight)
       end
     end
 
@@ -911,13 +911,14 @@ module Rakomi
 
     # ── single flight ────────────────────────────────────────────────────────────────────────────────────────────
 
-    def join_flight(key)
+    # By the token alone: it is good for one request, whatever scope that request asks for.
+    def join_flight(refresh_token)
       @refresh_mutex.synchronize do
-        flight = @flights[key]
+        flight = @flights[refresh_token]
         return [flight, false] if flight
 
-        @flights[key] = Flight.new(false)
-        [@flights[key], true]
+        @flights[refresh_token] = Flight.new(false)
+        [@flights[refresh_token], true]
       end
     end
 
@@ -929,10 +930,10 @@ module Rakomi
       flight.value || raise(outcome_unknown)
     end
 
-    def land(key, flight)
+    def land(refresh_token, flight)
       @refresh_mutex.synchronize do
         flight.done = true
-        @flights.delete(key)
+        @flights.delete(refresh_token)
         @refresh_landed.broadcast
       end
     end
