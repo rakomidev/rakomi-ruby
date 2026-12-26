@@ -550,6 +550,31 @@ class ClientTest < Minitest::Test
     assert_equal [true, false], [guest.anonymous?, user.anonymous?]
   end
 
+  # RFC 7518, section 6: the members of a key are base64url without padding, which has one spelling.
+  def test_a_key_with_a_member_that_is_not_strict_base64url_matches_nothing
+    # The last character of n, x and y has unused bits; 65537 fills the characters of e.
+    { "rsa-rs256" => %w[n e], "ec-es256" => %w[x y] }.each do |kid, members|
+      members.each do |member|
+        endings = ["!!", "=", "\n"]
+        endings << :unused_bit unless member == "e"
+        assert signing_key(published_key(kid)), kid
+        endings.each do |ending|
+          jwk = published_key(kid)
+          jwk[member] = ending == :unused_bit ? jwk[member][0..-2] + jwk[member][-1].succ : jwk[member] + ending
+          assert_nil signing_key(jwk), "#{member} #{ending.inspect}"
+        end
+      end
+    end
+  end
+
+  def signing_key(jwk)
+    Rakomi.const_get(:JWT).signing_key(jwk)
+  end
+
+  def published_key(kid)
+    fixture["exchanges"][1]["response"]["body"]["keys"].find { |key| key["kid"] == kid }
+  end
+
   def test_an_rsa_key_with_a_weak_exponent_matches_nothing
     # 1, 3, 65535 and 65538; AAEAAQ is 65537 with a leading zero.
     { "AQ" => false, "Aw" => false, "AP__" => false, "AQAC" => false, "AAEAAQ" => true }.each do |exponent, usable|
