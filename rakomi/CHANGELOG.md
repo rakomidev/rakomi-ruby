@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A signing key whose `n`, `e`, `x` or `y` is not base64url without padding (RFC 7518, section 6) is not used. Before, a trailing `=` was accepted.
+
 ## 0.7.0
 
 Upgrading from 0.6.0:

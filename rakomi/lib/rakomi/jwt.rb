@@ -32,15 +32,17 @@ module Rakomi
       raise malformed unless token.is_a?(String) && token.valid_encoding?
 
       parts = token.split(".", -1)
-      raise malformed unless parts.length == 3 && parts.all? { |part| part.match?(B64URL) }
+      raise malformed unless parts.length == 3
 
       header = json_object(parts[0])
       payload = json_object(parts[1])
       Decoded.new(header, payload, "#{parts[0]}.#{parts[1]}", b64(parts[2]))
     end
 
-    # base64url without padding, decoded strictly.
+    # base64url without padding, decoded strictly: "m0" also refuses unused bits that are set.
     def b64(part)
+      raise malformed unless part.match?(B64URL)
+
       (part.tr("-_", "+/") + ("=" * ((4 - (part.length % 4)) % 4))).unpack1("m0")
     rescue ArgumentError
       raise malformed
