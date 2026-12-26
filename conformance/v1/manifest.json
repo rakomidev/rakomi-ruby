@@ -1,6 +1,6 @@
 {
   "version": "1",
-  "generated_from": "816e370c69a05dbdb5b1622cbd95295d0a5e4013",
+  "generated_from": "ee0043e0a9692681cc20ace6b5c3d76d6b43e814",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -153,6 +153,8 @@
     "verify/client-pin-mismatch.json",
     "verify/client-pin-without-client.json",
     "verify/client-pin.json",
+    "verify/crit-empty.json",
+    "verify/crit-header.json",
     "verify/custom-clock-tolerance.json",
     "verify/dpop-bound.json",
     "verify/embedded-jwk-ignored.json",
@@ -179,6 +181,7 @@
     "verify/missing-iat.json",
     "verify/missing-iss.json",
     "verify/missing-jti.json",
+    "verify/missing-kid-single-key.json",
     "verify/missing-kid.json",
     "verify/missing-rkm-env.json",
     "verify/missing-sub.json",
@@ -220,7 +223,8 @@
     "discovery/fixtures/no-iss-parameter.json",
     "discovery/fixtures/no-revocation-no-logout.json",
     "discovery/fixtures/revocation-epoch-future.json",
-    "discovery/fixtures/revocation-epoch-past.json"
+    "discovery/fixtures/revocation-epoch-past.json",
+    "discovery/fixtures/single-key.json"
   ],
   "data": [
     "keys.json",
