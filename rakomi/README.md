@@ -41,7 +41,7 @@ A missing or invalid option raises `Rakomi::ConfigurationError` when the client 
 ## Sign a user in
 
 ```ruby
-# 1. Sign-in request: redirect the browser, keep the three values on the server side.
+# 1. Sign-in request: redirect the browser, keep the three values in the user's session.
 auth = client.build_authorization_request(redirect_uri: "https://app.example.com/callback")
 session[:rakomi] = { "state" => auth.state, "nonce" => auth.nonce, "code_verifier" => auth.code_verifier }
 redirect_to auth.url, allow_other_host: true
