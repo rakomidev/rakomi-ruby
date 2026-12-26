@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
+Released with the rakomi gem 0.7.0, which it now requires. The options of the strategy stay valid. An app that also calls
+the rakomi gem itself, for example `verify_access_token`, follows the upgrade notes in that gem's changelog.
+
+- A callback whose ID token cannot be checked because the issuer's keys cannot be read always fails with the OmniAuth
+  failure message `jwks_fetch_failed`. Before, it could be `discovery_failed`. An app that chooses its page by the
+  message should handle both.
 - New option `timeout` (seconds), passed to `Rakomi::Client.new(timeout:)`: it bounds each request to the token or revocation endpoint and each discovery or key set read. Default: the rakomi gem's (10 s, at most 6 s for a refresh). An invalid value is refused like any other invalid option.
-- Breaking: a callback whose query string repeats `code`, `state` or `iss` fails with `oauth/invalid_request` (RFC 6749 section 3.1). Before, the last value was taken.
+- Breaking: a callback whose query string repeats `code`, `state` or `iss` fails with the OmniAuth failure message `oauth_invalid_request` (RFC 6749 section 3.1). Before, the last value was taken.
 
 ## 0.6.0
 

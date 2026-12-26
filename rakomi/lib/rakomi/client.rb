@@ -8,8 +8,8 @@ require "time"
 require "uri"
 
 module Rakomi
-  # The result of Client#build_authorization_request. Store state, nonce and code_verifier on the server side (the
-  # user's session) until the callback; redirect the browser to url.
+  # The result of Client#build_authorization_request. Store state, nonce and code_verifier in the user's
+  # session until the callback; redirect the browser to url.
   AuthorizationRequest = Struct.new(:url, :state, :nonce, :code_verifier, keyword_init: true) do
     def inspect
       "#<struct Rakomi::AuthorizationRequest url=#{url.inspect}>"
@@ -230,7 +230,7 @@ module Rakomi
     end
 
     # A new authorization request: the URL to redirect the browser to, with PKCE S256, a fresh state and nonce. The
-    # caller keeps state, nonce and code_verifier on the server side; this client keeps none of them.
+    # caller keeps state, nonce and code_verifier in the user's session; this client keeps none of them.
     #
     # extra may name prompt, login_hint, resource, ui_locales, max_age and acr_values only.
     def build_authorization_request(redirect_uri:, scope: DEFAULT_SCOPE, extra: {})

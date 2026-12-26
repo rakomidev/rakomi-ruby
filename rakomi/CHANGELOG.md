@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
+
+Upgrading from 0.6.0:
+
+- `verify_access_token` returns a `Rakomi::VerifiedAccessToken`, not a Hash. Read the payload from `claims`, a
+  frozen Hash:
+
+  ```ruby
+  # 0.6.0
+  claims = client.verify_access_token(token, audience: audience)
+  user = claims["sub"]
+  # 0.7.0
+  verified = client.verify_access_token(token, audience: audience)
+  user = verified.user_id # nil for a machine-to-machine token, whose client is verified.client_id
+  tenant = verified.claims["tenant_id"]
+  ```
+
+- `rescue Rakomi::RefreshOutcomeUnknownError` still means: end the session. A refresh that was never sent now raises
+  `Rakomi::OAuthError` with the code `oauth/network_error` instead: keep the session and the refresh token, and try
+  again later.
+- Code that rescues `Rakomi::DiscoveryError` around `exchange_code` or `refresh_token` should also handle
+  `Rakomi::TokenError` with the code `jwks/fetch_failed`: the keys for the ID token could not be read, and the code or
+  the refresh token is spent.
+- A transport of your own keeps working. Let it raise `Rakomi::Transport::NotSent` when the request was certainly not
+  sent, so that a refresh keeps its token.
+- The other entries marked "Breaking" refuse tokens, callbacks and key sets that break the standard they name. They need
+  no change in your code.
+
+Changes:
 
 - Concurrent `refresh_token` calls of one client with the same token and different scopes share one request; the first one's scope is asked for. Before, each scope sent the token again, and a refresh token presented twice can end the session.
 - README: the sign-in example works with a Rails cookie session (string keys inside the session value) and no longer names a local variable `request`, which hid the controller's own.
