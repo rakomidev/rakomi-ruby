@@ -188,7 +188,7 @@ class ClientTest < Minitest::Test
 
   def hanging_server(release = nil)
     Server.new(fixture) do |_form|
-      sleep 5
+      release ? release.pop : sleep(5)
       tokens("late")
     end
   end
@@ -232,7 +232,8 @@ class ClientTest < Minitest::Test
   end
 
   def test_an_interrupt_of_the_caller_is_not_retried
-    server = hanging_server
+    release = Queue.new
+    server = hanging_server(release)
     c = client(server)
     c.discover
     caller_thread = Thread.new do
@@ -243,7 +244,9 @@ class ClientTest < Minitest::Test
     sleep 0.2 until server.counts[TOKEN_URL] == 1
     caller_thread.raise(IOError, "cancelled")
     assert_kind_of IOError, caller_thread.value
-    sleep 0.2
+    # The background gets its answer and ends: it is not left to the next test.
+    release << true
+    Timeout.timeout(10) { sleep 0.01 while Thread.list.any? { |t| t.name == "rakomi-abandoned" } }
     assert_equal 1, server.counts[TOKEN_URL]
   end
 

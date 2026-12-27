@@ -206,6 +206,85 @@ class InterruptTest < Minitest::Test
     assert_equal ["rt-late"], revocations(1).map { |r| r["token"] }
   end
 
+  # Interrupts the thread that calls `name`, right before or right after the method itself.
+  def interrupt_around(name, before:)
+    strike = -> { Thread.new(Thread.current) { |t| t.raise(Cancelled) }.join }
+    @client.define_singleton_method(name) do |*args, **options|
+      strike.call if before
+      result = super(*args, **options)
+      strike.call unless before
+      result
+    end
+  end
+
+  def test_an_interrupt_right_after_the_answer_revokes_its_tokens
+    [true, false].each do |before|
+      interrupt_around(:token_answer, before: before)
+      [-> { exchange }, -> { @client.refresh_token("rt-1") }].zip([%w[rt-late at-late], %w[rt-late]]) do |call, revoked|
+        @server.answer
+        assert_raises(Cancelled) { value(Thread.new(&call).tap { |t| t.report_on_exception = false }) }
+        assert_equal revoked, revocations(revoked.size).map { |r| r["token"] }
+        wait_until { background.none?(&:alive?) }
+        assert_empty @server.revoked
+      end
+    end
+  end
+
+  def test_the_last_waiting_thread_interrupted_after_the_outcome_revokes_its_tokens
+    interrupt_around(:wait_for, before: false)
+    leader = Thread.new { @client.refresh_token("rt-1") }
+    leader.report_on_exception = false
+    wait_until { !@server.sent.empty? }
+    waiting = Array.new(2) { Thread.new { @client.refresh_token("rt-1") } }
+    waiting.each { |t| t.report_on_exception = false }
+    wait_until { waiting.all? { |t| t.status == "sleep" } }
+    leader.raise(Cancelled)
+    assert_raises(Cancelled) { value(leader) }
+    @server.answer
+    waiting.each { |t| assert_raises(Cancelled) { value(t) } }
+    assert_equal ["rt-late"], revocations(1).map { |r| r["token"] }
+    wait_until { background.none?(&:alive?) }
+    assert_empty @server.revoked
+  end
+
+  def test_a_waiting_thread_interrupted_after_the_outcome_leaves_the_tokens_to_the_others
+    interrupt_around(:wait_for, before: false)
+    leader = Thread.new { @client.refresh_token("rt-1") }
+    wait_until { !@server.sent.empty? }
+    waiting = Thread.new { @client.refresh_token("rt-1") }
+    waiting.report_on_exception = false
+    wait_until { waiting.status == "sleep" }
+    @server.answer
+    assert_equal "rt-late", value(leader).refresh_token
+    assert_raises(Cancelled) { value(waiting) }
+    wait_until { background.none?(&:alive?) }
+    assert_empty @server.revoked
+  end
+
+  # A fork copies the refresh in flight, not the thread that sends it.
+  def test_a_forked_process_does_not_send_or_wait_for_the_refresh_of_its_parent
+    skip "no fork on this platform" unless Process.respond_to?(:fork)
+    leader = Thread.new { @client.refresh_token("rt-1") }
+    wait_until { !@server.sent.empty? }
+    reader, writer = IO.pipe
+    pid = fork do
+      2.times do
+        Timeout.timeout(5) { @client.refresh_token("rt-1") }
+      rescue Exception => e # rubocop:disable Lint/RescueException -- the parent asserts on it
+        writer.puts "#{e.class} #{@server.sent.size}"
+      end
+      writer.close
+      exit!(0)
+    end
+    writer.close
+    Process.wait(pid)
+    assert_equal "Rakomi::RefreshOutcomeUnknownError 1\n" * 2, reader.read
+    @server.answer
+    assert_equal "rt-late", value(leader).refresh_token
+  ensure
+    reader&.close
+  end
+
   # On Ruby 3.1 and 3.2 a new thread may run only later: its name must not depend on that.
   def test_a_background_thread_has_its_name_from_the_start
     abandoned = Rakomi::Client.const_get(:Abandoned, false)
@@ -245,6 +324,46 @@ class InterruptTest < Minitest::Test
     assert_kind_of Rakomi::RefreshOutcomeUnknownError, value(waiting)
     @server.answer
     assert_equal "rt-late", value(Thread.new { @client.refresh_token("rt-1") }).refresh_token
+  end
+
+  # Not a byte has left: the refresh token is still good, and the waiting threads may try again.
+  def test_an_interrupt_before_the_request_leaves_tells_the_waiting_threads_that_nothing_was_sent
+    connecting = Queue.new
+    client = Rakomi::Client.new(issuer: ISSUER, client_id: "client-1")
+    document = @client.discover
+    client.define_singleton_method(:discover) { document }
+    client.instance_variable_get(:@transport).define_singleton_method(:call) do |*_request, **|
+      connecting << true
+      sleep
+    end
+    leader = Thread.new { client.refresh_token("rt-1") }
+    leader.report_on_exception = false
+    Timeout.timeout(5) { connecting.pop }
+    waiting = Thread.new { client.refresh_token("rt-1") rescue $! } # rubocop:disable Style/RescueModifier
+    wait_until { waiting.status == "sleep" }
+    leader.raise(Cancelled)
+    assert_raises(Cancelled) { value(leader) }
+    error = value(waiting)
+    refute_kind_of Rakomi::RefreshOutcomeUnknownError, error
+    assert_equal "oauth/network_error", error.code
+    assert_empty background
+  end
+
+  def test_an_interrupt_during_discovery_tells_the_waiting_threads_that_nothing_was_sent
+    reading = Queue.new
+    @client.define_singleton_method(:discover) do
+      reading << true
+      sleep
+    end
+    leader = Thread.new { @client.refresh_token("rt-1") }
+    leader.report_on_exception = false
+    Timeout.timeout(5) { reading.pop }
+    waiting = Thread.new { @client.refresh_token("rt-1") rescue $! } # rubocop:disable Style/RescueModifier
+    wait_until { waiting.status == "sleep" }
+    leader.raise(Cancelled)
+    assert_raises(Cancelled) { value(leader) }
+    assert_equal "oauth/network_error", value(waiting).code
+    assert_empty @server.sent
   end
 
   # The first answer was lost, so the server may have used the refresh token up, though the retry never left.
@@ -319,9 +438,10 @@ class InterruptTest < Minitest::Test
   # request has left.
   def test_a_request_that_was_not_sent_ends_with_its_thread
     silent = TCPServer.new("127.0.0.1", 0)
+    handed = []
     client = Rakomi::Client.new(issuer: ISSUER, client_id: "client-1")
     thread = Thread.new do
-      client.send(:send_post, "https://127.0.0.1:#{silent.addr[1]}/token", {}, "a=b", 5) { flunk "handed over" }
+      client.send(:send_post, "https://127.0.0.1:#{silent.addr[1]}/token", {}, "a=b", 5) { |late| handed << late }
     end
     thread.report_on_exception = false
     connection = silent.accept
@@ -329,6 +449,7 @@ class InterruptTest < Minitest::Test
     thread.raise(Cancelled)
     assert_raises(Cancelled) { value(thread) }
     wait_until { Thread.list.none? { |t| t.name == Rakomi::Deadline::WORKER_NAME } }
+    assert_equal [nil], handed
     assert_empty background
   ensure
     connection&.close
