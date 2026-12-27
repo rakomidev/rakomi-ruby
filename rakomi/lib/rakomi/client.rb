@@ -79,8 +79,12 @@ module Rakomi
   #   headers and body). Default 10, and at most 6 for a refresh-token grant (a larger value does not lengthen it) so that the one retry of a lost refresh answer
   #   (within 8 s of the first send) still fits the 10 s the server keeps a lost rotation. A request that runs out
   #   of time once it has begun to leave is a lost answer: oauth/network_error (a refresh is retried once like any lost
-  #   answer). To cancel a call, interrupt the calling thread (Timeout.timeout, Thread#raise): the request stops and
-  #   nothing is retried.
+  #   answer). To cancel a call, interrupt the calling thread (Timeout.timeout, Thread#raise): it is released at once
+  #   and nothing is retried. A code exchange or refresh that has begun to leave is answered in the background, within
+  #   the same time, and the tokens it brings are revoked, unless another thread waits for the same refresh. After an
+  #   interrupted refresh the outcome is unknown: do not present that refresh token again; the user may have to sign in
+  #   again. The process does not wait for such a request when it ends, and a forked process does not have it; the
+  #   tokens then stay valid until they expire.
   #   The same value (default 10) bounds each discovery read as a whole (the metadata document and its key set:
   #   discovery/timeout from #discover) and each later read of the key set (jwks/fetch_failed from
   #   verify_access_token). A read that fails or runs out of time answers the calls of the next 5 s, then the issuer
@@ -105,6 +109,9 @@ module Rakomi
     REFRESH_TIMEOUT = 6
     MAX_RETRY_AFTER = 120
     PLATFORM_AUDIENCE = "https://api.rakomi.com"
+    # Requests of interrupted threads that may be answered in the background at the same time, in the whole process.
+    # One more is stopped, and tokens it was issued stay valid until they expire.
+    MAX_ABANDONED_REQUESTS = 10
 
     AUTH_METHODS = %w[client_secret_basic client_secret_post].freeze
     EXTRA_PARAMETERS = %w[prompt login_hint resource ui_locales max_age acr_values].freeze
@@ -122,9 +129,43 @@ module Rakomi
       registration_not_supported invalid_target invalid_dpop_proof use_dpop_nonce
     ].freeze
 
-    # One refresh in progress, shared by the threads that ask to refresh the same token at the same time.
-    Flight = Struct.new(:done, :value, :error)
+    # One refresh in progress, shared by the threads that ask to refresh the same token at the same time: how many
+    # wait for it besides the one that sent it, and whether that one was interrupted and the background lands it.
+    Flight = Struct.new(:done, :value, :error, :waiting, :handed_over)
     private_constant :Flight
+
+    # The threads that finish the requests of interrupted threads. Each catches whatever is raised in it, and none
+    # keeps the process from ending.
+    module Abandoned
+      NAME = "rakomi-abandoned"
+      @mutex = Mutex.new
+      @threads = []
+
+      # Runs the block in a thread of its own. False, and nothing run, when MAX_ABANDONED_REQUESTS run already or no
+      # thread can be started. After a fork the threads of the parent count as ended.
+      def self.run(&work)
+        @mutex.synchronize do
+          @threads.select!(&:alive?)
+          return false if @threads.size >= MAX_ABANDONED_REQUESTS
+
+          @threads << Thread.new { quietly(&work) }
+        end
+        true
+      rescue ThreadError
+        false
+      end
+
+      def self.quietly(&work)
+        Thread.current.name = NAME
+        Thread.current.report_on_exception = false
+        # The thread inherits the deferral of the interrupted one; without this it would hold up the end of the process.
+        Thread.handle_interrupt(Object => :immediate, &work)
+      rescue Exception # rubocop:disable Lint/RescueException -- with Thread.abort_on_exception it would end the app's main thread
+        nil
+      end
+      private_class_method :quietly
+    end
+    private_constant :Abandoned
 
     # A document of the issuer and the last failure to read it, each with its time. Both are replaced whole, under the
     # mutex of the reader, and read without it.
@@ -292,14 +333,16 @@ module Rakomi
       end
       form = { "grant_type" => "authorization_code", "code" => code, "redirect_uri" => redirect_uri,
                "code_verifier" => code_verifier }
-      token_answer(token_request(form) || raise(network_error), nonce: nonce, refresh: false)
+      response = token_request(form) { |late| finish_later { end_tokens(late.call, refresh: false) } }
+      token_answer(response || raise(network_error), nonce: nonce, refresh: false)
     end
 
     # Refreshes tokens. Rakomi rotates the refresh token on every use: store the new refresh token BEFORE you use the
     # new access token. Concurrent calls of one client with the same token share one request, also when their scopes
     # differ: the first one's scope is asked for. After a lost answer (no response, or a 5xx other than 503 and 521 to
     # 523, within 8 s) the request is sent once more at once; if that does not settle it,
-    # Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. A request that
+    # Rakomi::RefreshOutcomeUnknownError: end the session and never present that refresh token again. The same holds
+    # when the calling thread is interrupted during the call. A request that
     # was never sent (the issuer's name not found, no connection) is Rakomi::OAuthError oauth/network_error: the
     # refresh token is still good, try again later. So it is after a Rakomi::DiscoveryError: nothing was sent.
     def refresh_token(refresh_token, scope: nil)
@@ -308,12 +351,16 @@ module Rakomi
       return wait_for(flight) unless leader
 
       begin
-        flight.value = refresh_once(refresh_token, scope)
-      rescue StandardError => e
-        flight.error = e
+        flight.value = refresh_once(refresh_token, scope) do |late, retried|
+          flight.handed_over = finish_later { finish_refresh(refresh_token, flight, late, retried: retried) }
+        end
+      rescue Error => e
+        # Any other error, an interrupt above all, says nothing about the refresh token: the threads that wait get an
+        # unknown outcome.
+        flight.error = e unless flight.handed_over
         raise
       ensure
-        land(refresh_token, flight)
+        land(refresh_token, flight) unless flight.handed_over
       end
     end
 
@@ -693,9 +740,10 @@ module Rakomi
 
     # ── token endpoint ───────────────────────────────────────────────────────────────────────────────────────────
 
-    def token_request(form)
+    # `issued` takes over the request when the calling thread is interrupted while it is out (see #send_post).
+    def token_request(form, &issued)
       refresh = form["grant_type"] == "refresh_token"
-      post_form(discover.token_endpoint, form, limit(refresh))
+      post_form(discover.token_endpoint, form, limit(refresh), &issued)
     end
 
     # A refresh never runs longer than REFRESH_TIMEOUT, whatever the caller's timeout: the retry of a lost answer
@@ -707,7 +755,7 @@ module Rakomi
 
     # POSTs a form with the client's authentication (RFC 6749, section 2.3). Returns the Rakomi::Response, or nil when
     # no answer arrived. Raises Rakomi::OAuthError oauth/network_error when the request was certainly not sent.
-    def post_form(url, form, timeout = client_timeout)
+    def post_form(url, form, timeout = client_timeout, &issued)
       headers = { "content-type" => "application/x-www-form-urlencoded", "accept" => "application/json" }
       form = form.dup
       case @auth_method
@@ -720,17 +768,27 @@ module Rakomi
       else
         form["client_id"] = @client_id
       end
-      send_post(url, headers, URI.encode_www_form(form), timeout)
+      send_post(url, headers, URI.encode_www_form(form), timeout, &issued)
     end
 
     # One request under the client's total timeout, in a worker thread (Deadline#run). A failure of the transport
     # and the time running out are a lost answer (nil), unless the request had not begun to leave; an interrupt of the
     # calling thread is not caught here.
-    def send_post(url, headers, body, timeout)
+    #
+    # `issued` is called when the calling thread is interrupted and the request may have left. It gets a callable that
+    # waits for the answer, for the time left, and returns it, or nil; it returns true when it takes the request over.
+    # Without it, or for a request that has not begun to leave, the request ends with the interrupt.
+    def send_post(url, headers, body, timeout, &issued)
       attempt = Attempt.new
       options = @http ? {} : { attempt: attempt }
+      deadline = Deadline.new(timeout)
+      interrupted = issued && lambda do |worker|
+        next false if !@http && attempt.give_up
+
+        issued.call(-> { late_answer(worker, deadline) })
+      end
       answer = begin
-        Deadline.new(timeout).run do
+        deadline.run(interrupted: interrupted) do
           response = @transport.call("POST", url, headers, body, **options)
           response.respond_to?(:status) && response.status.is_a?(Integer) ? response : nil
         rescue Transport::NotSent
@@ -746,17 +804,48 @@ module Rakomi
       answer
     end
 
+    # The answer of a request whose thread was interrupted, or nil. The worker is ended when the time is up.
+    def late_answer(worker, deadline)
+      answer = worker.join(deadline.left) && worker.value
+      answer == :not_sent ? nil : answer
+    ensure
+      worker.kill
+    end
+
+    # Hands the rest of an interrupted request to the background. False when that is not possible.
+    def finish_later(&work)
+      return true if Abandoned.run(&work)
+
+      log_warning("rakomi: a token request of an interrupted thread was stopped; tokens it was issued stay valid until they expire")
+      false
+    end
+
+    # Lands the refresh of an interrupted thread: the threads that wait for it get its outcome. When none does, its
+    # tokens are revoked. It is never sent again.
+    def finish_refresh(refresh_token, flight, late, retried:)
+      response = late.call # may raise anything a transport raises; the waiting threads are released all the same
+      answered = retried ? settled?(response) : !lost?(response)
+      flight.value = token_answer(response, nonce: nil, refresh: true) if answered
+    rescue Error => e
+      flight.error = e
+    ensure
+      waiting = land(refresh_token, flight)
+      end_tokens(response, refresh: true) if flight.value && waiting.zero?
+    end
+
+    # The block takes over a request whose thread is interrupted while it is out: it gets the callable of #send_post and
+    # whether the request was the retry, and returns true when it took the request over.
     def refresh_once(refresh_token, scope)
       form = { "grant_type" => "refresh_token", "refresh_token" => refresh_token }
       form["scope"] = scope if scope
       discover # its failure is not one of the refresh request
       started = [monotonic, @clock.call]
-      first = token_request(form) # raises when it was not sent: the token is still good
+      first = token_request(form) { |late| yield late, false } # raises when it was not sent: the token is still good
       return token_answer(first, nonce: nil, refresh: true) unless lost?(first)
       raise outcome_unknown if elapsed_since(started) > RETRY_DEADLINE
 
       second = begin
-        token_request(form)
+        token_request(form) { |late| yield late, true }
       rescue Error # not sent, but the first one may have rotated the token
         nil
       end
@@ -795,16 +884,20 @@ module Rakomi
       body = json_body(response)
       successor = body["refresh_token"]
       successor = nil unless successor.is_a?(String) && !successor.empty?
+      settled = false
       begin
         reason = unusable_reason(body, refresh)
         raise OAuthError.new("the token answer #{reason}", code: "oauth/invalid_token_response") if reason
 
         claims = body["id_token"] && verify_new_id_token(body["id_token"], nonce: refresh ? nil : nonce)
+        settled = true
       rescue Error
-        revoke_dropped(successor, "refresh_token") if successor
-        access_token = body["access_token"]
-        revoke_dropped(access_token, "access_token") if !refresh && access_token.is_a?(String) && !access_token.empty?
+        dropped_tokens(body, refresh).each { |token, hint| revoke_dropped(token, hint) }
+        settled = true
         raise
+      ensure
+        # Interrupted while the ID token was verified or the tokens were revoked.
+        finish_later { end_tokens(response, refresh: refresh) } unless settled
       end
       TokenSet.new(access_token: body["access_token"], token_type: body["token_type"], expires_in: body["expires_in"],
                    refresh_token: successor, id_token: body["id_token"], scope: body["scope"],
@@ -834,11 +927,27 @@ module Rakomi
     # the error: its refresh token first, then, on a code exchange, its access token, whether or not the first
     # revocation succeeded. A failed revocation, whatever it raises, is logged without the token (only the error
     # code, or the class of an unexpected error) and does not change the error; nor does a logger that raises.
-    def revoke_dropped(token, token_type_hint)
+    def revoke_dropped(token, token_type_hint, tries: 1)
       revoke_token(token, token_type_hint: token_type_hint)
     rescue StandardError => e
+      retry if (tries -= 1).positive?
+
       reason = e.is_a?(Error) ? e.code : e.class.name
       log_warning("rakomi: the #{token_type_hint.tr("_", " ")} of a dropped token answer was not revoked (#{reason})")
+    end
+
+    # The tokens of an answer that end the session it started: the refresh token and, on a code exchange, the access
+    # token, each with its hint.
+    def dropped_tokens(body, refresh)
+      kinds = refresh ? %w[refresh_token] : %w[refresh_token access_token]
+      kinds.map { |kind| [body[kind], kind] }.select { |token, _| token.is_a?(String) && !token.empty? }
+    end
+
+    # Revokes the tokens of an answer that came after its thread was interrupted, each tried twice at most.
+    def end_tokens(response, refresh:)
+      return unless response && response.status.between?(200, 299)
+
+      dropped_tokens(json_body(response), refresh).each { |token, hint| revoke_dropped(token, hint, tries: 2) }
     end
 
     def log_warning(message)
@@ -915,26 +1024,35 @@ module Rakomi
     def join_flight(refresh_token)
       @refresh_mutex.synchronize do
         flight = @flights[refresh_token]
-        return [flight, false] if flight
+        if flight
+          flight.waiting += 1
+          return [flight, false]
+        end
 
-        @flights[refresh_token] = Flight.new(false)
+        @flights[refresh_token] = Flight.new(false, nil, nil, 0, false)
         [@flights[refresh_token], true]
       end
     end
 
     def wait_for(flight)
-      @refresh_mutex.synchronize { @refresh_landed.wait(@refresh_mutex) until flight.done }
+      @refresh_mutex.synchronize do
+        @refresh_landed.wait(@refresh_mutex) until flight.done
+      ensure
+        flight.waiting -= 1 unless flight.done # interrupted: it waits no longer
+      end
       raise flight.error.dup if flight.error
 
       # No value: the thread that sent the request was interrupted, so what became of it is unknown.
       flight.value || raise(outcome_unknown)
     end
 
+    # Returns how many threads got the outcome.
     def land(refresh_token, flight)
       @refresh_mutex.synchronize do
         flight.done = true
         @flights.delete(refresh_token)
         @refresh_landed.broadcast
+        flight.waiting
       end
     end
 

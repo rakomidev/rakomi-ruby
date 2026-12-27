@@ -207,7 +207,13 @@ lookup, connect, TLS, headers and body), also for your own transport. Without it
 a refresh-token grant 6, so that the one retry of a lost refresh answer (within 8 seconds) still fits the 10 seconds
 the server keeps a rotation. A request that runs out of time
 once it has begun to leave is a lost answer (`oauth/network_error`; a refresh is then retried once). To cancel a
-call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): nothing is retried. The same `timeout`
+call, interrupt the calling thread (`Timeout.timeout`, `Thread#raise`): it is released at once and nothing is
+retried. A code exchange or a refresh that has begun to leave is then answered in the background, within the same
+time limit, and the tokens it brings are revoked. When another thread waits for the same refresh, that thread gets
+them instead. After an interrupted `refresh_token` the outcome is unknown, because the server may have used the
+refresh token up: never present it again; the user may have to sign in again. At most 10 such requests run at a time
+in a process; one more is stopped. A process that ends does not wait for them, and a process forked meanwhile (Puma,
+Sidekiq) starts without them; tokens whose request was cut off stay valid until they expire. The same `timeout`
 (default 10 seconds) bounds the client's discovery: each read of the metadata document and its key set as a
 whole (`discovery/timeout`), and each later read of the key set (`jwks/fetch_failed`).
 
