@@ -3,7 +3,8 @@
 ## Unreleased
 
 - An interrupt of the calling thread (`Timeout.timeout`, `Thread#raise`, `Thread#kill`) during `exchange_code` or `refresh_token` no longer loses the tokens the server issues. The caller is still released at once; a request that has begun to leave is answered in the background within its time limit, and its tokens are revoked. Before, the request was cut off, and the session it had started stayed open with nobody to use or end it.
-- Threads that wait for a refresh whose own thread is interrupted get the outcome of its request. When no usable answer comes, or the request never left, they get `Rakomi::RefreshOutcomeUnknownError`; before, they could get that thread's own exception.
+- Threads that wait for a refresh whose own thread is interrupted get the outcome of its request. When no usable answer comes, they get `Rakomi::RefreshOutcomeUnknownError`; before, they could get that thread's own exception. When the request certainly never left, they get `oauth/network_error`: the refresh token is still good.
+- A forked process that refreshes a token its parent was refreshing at the time of the fork gets `Rakomi::RefreshOutcomeUnknownError` at once. Before, it waited forever.
 - A signing key whose `n`, `e`, `x` or `y` is not base64url without padding (RFC 7518, section 6) is not used. Before, a trailing `=` was accepted.
 
 ## 0.7.0
