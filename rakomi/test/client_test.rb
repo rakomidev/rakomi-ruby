@@ -132,7 +132,8 @@ class ClientTest < Minitest::Test
     assert_equal 1, server.counts[TOKEN_URL]
   end
 
-  def test_concurrent_refreshes_share_an_unexpected_error
+  # It says nothing about the refresh token, so the threads that wait get an unknown outcome, never a foreign error.
+  def test_an_unexpected_error_of_a_refresh_stays_with_the_thread_that_sent_it
     gate = Queue.new
     server = Server.new(fixture) { |_form| tokens("rt-2") }
     c = client(server)
@@ -144,7 +145,8 @@ class ClientTest < Minitest::Test
     threads = Array.new(3) { Thread.new { c.refresh_token("rt-1") rescue $! } } # rubocop:disable Style/RescueModifier
     sleep 0.05 until threads.count { |t| t.status == "sleep" } == 3
     gate << :go
-    assert_equal [ArgumentError], threads.map { |t| t.value.class }.uniq
+    assert_equal [ArgumentError] + ([Rakomi::RefreshOutcomeUnknownError] * 2),
+                 threads.map { |t| t.value.class }.sort_by(&:name)
   end
 
   def test_exchange_code_refuses_a_missing_nonce_before_any_request
