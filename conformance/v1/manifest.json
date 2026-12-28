@@ -1,6 +1,6 @@
 {
   "version": "1",
-  "generated_from": "ee0043e0a9692681cc20ace6b5c3d76d6b43e814",
+  "generated_from": "6bd5c38e9fad096424c2f94b6e387f8e2bea05ff",
   "files": [
     "authorize/bare-scheme-redirect.json",
     "authorize/custom-scope.json",
@@ -157,6 +157,9 @@
     "verify/crit-header.json",
     "verify/custom-clock-tolerance.json",
     "verify/dpop-bound.json",
+    "verify/ec-key-x-newline.json",
+    "verify/ec-key-x-other-character.json",
+    "verify/ec-key-x-padding.json",
     "verify/embedded-jwk-ignored.json",
     "verify/empty-client-id.json",
     "verify/empty-rkm-env.json",
@@ -197,6 +200,9 @@
     "verify/revoked-by-epoch.json",
     "verify/rs256-header-on-ec-key.json",
     "verify/rs256-mode-a.json",
+    "verify/rsa-key-n-newline.json",
+    "verify/rsa-key-n-other-character.json",
+    "verify/rsa-key-n-padding.json",
     "verify/rsa-signature-not-below-modulus.json",
     "verify/tampered-payload.json",
     "verify/tenant-pin-mode-a-mismatch.json",
@@ -220,6 +226,7 @@
   "fixtures": [
     "discovery/fixtures/endpoints-with-query.json",
     "discovery/fixtures/full.json",
+    "discovery/fixtures/malformed-key-members.json",
     "discovery/fixtures/no-iss-parameter.json",
     "discovery/fixtures/no-revocation-no-logout.json",
     "discovery/fixtures/revocation-epoch-future.json",
